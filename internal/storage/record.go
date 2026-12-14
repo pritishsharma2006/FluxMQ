@@ -95,35 +95,7 @@ func (c Codec) Encode(r Record) ([]byte, error) {
 // Recovery must never truncate based on ErrIncompleteRecord alone.
 // A damaged prefix can also look like a short write.
 func (c Codec) Decode(src []byte) (Record, int, error) {
-	if len(src) < prefixSize {
-		return Record{}, 0, ErrIncompleteRecord
-	}
-	size := uint64(binary.BigEndian.Uint32(src[:4])) + prefixSize
-	if size < RecordOverhead {
-		return Record{}, 0, ErrCorruptRecord
-	}
-	if len(src) >= 9 && src[8] != recordVersion {
-		return Record{}, 0, fmt.Errorf("%w: %d", ErrUnsupportedVersion, src[8])
-	}
-	if size > math.MaxInt || size > RecordOverhead+uint64(c.MaxKeySize)+uint64(c.MaxValueSize) {
-		return Record{}, 0, ErrRecordTooLarge
-	}
-	if len(src) < RecordOverhead {
-		return Record{}, 0, ErrIncompleteRecord
-	}
-	if src[9] != 0 {
-		return Record{}, 0, fmt.Errorf("%w: reserved attributes set", ErrCorruptRecord)
-	}
-	keyLen := binary.BigEndian.Uint32(src[26:30])
-	k := uint64(keyLen)
-	if keyLen == absentKey {
-		k = 0
-	}
-	v := uint64(binary.BigEndian.Uint32(src[30:34]))
-	if RecordOverhead+k+v != size {
-		return Record{}, 0, fmt.Errorf("%w: inconsistent lengths", ErrCorruptRecord)
-	}
-	n, err := c.encodedSize(k, v)
+	n, keyLen, err := c.decodeHeader(src)
 	if err != nil {
 		return Record{}, 0, err
 	}
@@ -133,14 +105,50 @@ func (c Codec) Decode(src []byte) (Record, int, error) {
 	if crc32.Checksum(src[8:n], castagnoli) != binary.BigEndian.Uint32(src[4:8]) {
 		return Record{}, 0, fmt.Errorf("%w: CRC32C mismatch", ErrCorruptRecord)
 	}
-	endKey := RecordOverhead + int(k)
 	r := Record{
 		Offset:      binary.BigEndian.Uint64(src[10:18]),
 		TimestampMS: int64(binary.BigEndian.Uint64(src[18:26])),
-		Value:       src[endKey:n:n],
 	}
+	endKey := RecordOverhead
 	if keyLen != absentKey {
+		endKey += int(keyLen)
 		r.Key = src[RecordOverhead:endKey:endKey]
 	}
+	r.Value = src[endKey:n:n]
 	return r, n, nil
+}
+
+// decodeHeader checks framing and limits without requiring the payload.
+// The returned key length retains the absent-key sentinel.
+func (c Codec) decodeHeader(src []byte) (int, uint32, error) {
+	if len(src) < prefixSize {
+		return 0, 0, ErrIncompleteRecord
+	}
+	size := uint64(binary.BigEndian.Uint32(src[:4])) + prefixSize
+	if size < RecordOverhead {
+		return 0, 0, ErrCorruptRecord
+	}
+	if len(src) >= 9 && src[8] != recordVersion {
+		return 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedVersion, src[8])
+	}
+	if size > math.MaxInt || size > RecordOverhead+uint64(c.MaxKeySize)+uint64(c.MaxValueSize) {
+		return 0, 0, ErrRecordTooLarge
+	}
+	if len(src) < RecordOverhead {
+		return 0, 0, ErrIncompleteRecord
+	}
+	if src[9] != 0 {
+		return 0, 0, fmt.Errorf("%w: reserved attributes set", ErrCorruptRecord)
+	}
+	keyLen := binary.BigEndian.Uint32(src[26:30])
+	k := uint64(keyLen)
+	if keyLen == absentKey {
+		k = 0
+	}
+	v := uint64(binary.BigEndian.Uint32(src[30:34]))
+	if RecordOverhead+k+v != size {
+		return 0, 0, fmt.Errorf("%w: inconsistent lengths", ErrCorruptRecord)
+	}
+	n, err := c.encodedSize(k, v)
+	return n, keyLen, err
 }
