@@ -1,0 +1,92 @@
+package config
+
+import (
+	"flag"
+	"io"
+	"strings"
+	"testing"
+)
+
+func parse(args ...string) (Config, error) {
+	fs := flag.NewFlagSet("fluxmq", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfg := RegisterFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+	return *cfg, cfg.Validate()
+}
+
+func TestDefaults(t *testing.T) {
+	got, err := parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{
+		BrokerID: "broker-1", ListenAddr: "127.0.0.1:7101", DataDir: "data",
+		SegmentSize: 4194304, MaxMessageSize: 1048576, MaxKeySize: 65536,
+		MaxRequestSize: 2097152, MaxResponseSize: 4194304, MaxConnections: 128,
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestCustomConfig(t *testing.T) {
+	got, err := parse("-broker-id=node-2", "-listen=[::1]:7102", "-data-dir", `C:\FluxMQ Data\node-2`,
+		"-segment-size=8192", "-max-message-size=1024", "-max-key-size=128",
+		"-max-request-size=2048", "-max-response-size=4096", "-max-connections=8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{
+		BrokerID: "node-2", ListenAddr: "[::1]:7102", DataDir: `C:\FluxMQ Data\node-2`,
+		SegmentSize: 8192, MaxMessageSize: 1024, MaxKeySize: 128,
+		MaxRequestSize: 2048, MaxResponseSize: 4096, MaxConnections: 8,
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestInvalidConfig(t *testing.T) {
+	for _, tt := range []struct {
+		arg   string
+		field string
+	}{
+		{"-broker-id=", "broker-id"},
+		{"-broker-id=node 1", "broker-id"},
+		{"-data-dir=  ", "data-dir"},
+		{"-data-dir=bad\x00path", "data-dir"},
+		{"-data-dir", "data-dir"},
+		{"-listen=", "listen"},
+		{"-listen=:7101", "listen"},
+		{"-listen=127.0.0.1", "listen"},
+		{"-listen=999.1.1.1:7101", "listen"},
+		{"-listen=::1:7101", "listen"},
+		{"-listen=localhost:tcp", "listen"},
+		{"-listen=localhost:0", "listen"},
+		{"-listen=localhost:65536", "listen"},
+		{"-max-connections=0", "max-connections"},
+		{"-max-connections=-1", "max-connections"},
+		{"-max-connections=many", "max-connections"},
+		{"-segment-size=0", "segment-size"},
+		{"-max-message-size=-1", "max-message-size"},
+		{"-max-key-size=0", "max-key-size"},
+		{"-max-request-size=0", "max-request-size"},
+		{"-max-response-size=-1", "max-response-size"},
+		{"-max-message-size=9223372036854775807", "max-message-size"},
+		{"-max-response-size=4294967296", "max-response-size"},
+		// The default maximum key and value together occupy 1,114,112 bytes.
+		{"-segment-size=1114112", "segment-size"},
+		{"-max-request-size=1114112", "max-request-size"},
+		{"-max-response-size=1114112", "max-response-size"},
+	} {
+		t.Run(tt.arg, func(t *testing.T) {
+			_, err := parse(tt.arg)
+			if err == nil || !strings.Contains(err.Error(), tt.field) {
+				t.Fatalf("want error mentioning %q, got %v", tt.field, err)
+			}
+		})
+	}
+}

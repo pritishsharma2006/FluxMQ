@@ -1,0 +1,10 @@
+# Local executables and broker data
+/fluxmq
+/fluxmq.exe
+/data/
+
+# Go test binaries and coverage
+*.test
+*.test.exe
+/coverage.out
+/coverage.html

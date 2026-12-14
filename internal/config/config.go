@@ -1,0 +1,94 @@
+// Package config defines the broker's command-line settings.
+package config
+
+import (
+	"flag"
+	"fmt"
+	"math"
+	"net"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+type Config struct {
+	BrokerID        string
+	ListenAddr      string
+	DataDir         string
+	SegmentSize     int64
+	MaxMessageSize  int64
+	MaxKeySize      int64
+	MaxRequestSize  int64
+	MaxResponseSize int64
+	MaxConnections  int
+}
+
+// RegisterFlags binds settings to fs. Call Validate after parsing.
+func RegisterFlags(fs *flag.FlagSet) *Config {
+	c := new(Config)
+	fs.StringVar(&c.BrokerID, "broker-id", "broker-1", "unique broker identifier")
+	fs.StringVar(&c.ListenAddr, "listen", "127.0.0.1:7101", "TCP address (IP or localhost and port)")
+	fs.StringVar(&c.DataDir, "data-dir", "data", "broker data directory")
+	fs.Int64Var(&c.SegmentSize, "segment-size", 4<<20, "log segment size in bytes")
+	fs.Int64Var(&c.MaxMessageSize, "max-message-size", 1<<20, "maximum message value in bytes")
+	fs.Int64Var(&c.MaxKeySize, "max-key-size", 64<<10, "maximum message key in bytes")
+	fs.Int64Var(&c.MaxRequestSize, "max-request-size", 2<<20, "maximum request frame in bytes")
+	fs.Int64Var(&c.MaxResponseSize, "max-response-size", 4<<20, "maximum response frame in bytes")
+	fs.IntVar(&c.MaxConnections, "max-connections", 128, "maximum concurrent TCP connections")
+	return c
+}
+
+func (c Config) Validate() error {
+	if c.BrokerID == "" || strings.IndexFunc(c.BrokerID, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return fmt.Errorf("broker-id must be nonempty and contain no whitespace or control characters")
+	}
+	if strings.TrimSpace(c.DataDir) == "" || strings.ContainsRune(c.DataDir, 0) {
+		return fmt.Errorf("data-dir must be a nonempty path without null bytes")
+	}
+	host, port, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	if net.ParseIP(host) == nil && !strings.EqualFold(host, "localhost") {
+		return fmt.Errorf("listen host %q must be an IP address or localhost", host)
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return fmt.Errorf("listen port %q must be between 1 and 65535", port)
+	}
+	if c.MaxConnections <= 0 {
+		return fmt.Errorf("max-connections must be positive")
+	}
+	// Bound lengths before summing them so oversized inputs cannot wrap.
+	for _, limit := range []struct {
+		name string
+		size int64
+	}{
+		{"max-message-size", c.MaxMessageSize},
+		{"max-key-size", c.MaxKeySize},
+		{"max-request-size", c.MaxRequestSize},
+		{"max-response-size", c.MaxResponseSize},
+	} {
+		if limit.size <= 0 || limit.size > math.MaxUint32 {
+			return fmt.Errorf("%s must be between 1 and %d bytes", limit.name, int64(math.MaxUint32))
+		}
+	}
+	// Minimum space for one maximum-size key/value and the planned fixed headers.
+	const (
+		recordHeader   = 34
+		requestHeader  = 16
+		responseHeader = 18
+	)
+	payload := c.MaxKeySize + c.MaxMessageSize
+	if c.SegmentSize < payload+recordHeader {
+		return fmt.Errorf("segment-size must be at least %d bytes for one keyed record", payload+recordHeader)
+	}
+	if c.MaxRequestSize < payload+requestHeader {
+		return fmt.Errorf("max-request-size must be at least %d bytes for a keyed message and request header", payload+requestHeader)
+	}
+	if c.MaxResponseSize < payload+responseHeader {
+		return fmt.Errorf("max-response-size must be at least %d bytes for a keyed message and response header", payload+responseHeader)
+	}
+	return nil
+}
