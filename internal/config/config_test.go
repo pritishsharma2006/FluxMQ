@@ -3,6 +3,7 @@ package config
 import (
 	"flag"
 	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -46,6 +47,28 @@ func TestCustomConfig(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestRecordPayloadLimit(t *testing.T) {
+	cfg, err := parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even the largest case fits the segment and both frame limits.
+	cfg.SegmentSize = math.MaxUint32 + 16
+	cfg.MaxRequestSize = math.MaxUint32
+	cfg.MaxResponseSize = math.MaxUint32
+	cfg.MaxMessageSize = math.MaxUint32 - 30 - cfg.MaxKeySize
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("exact record limit rejected: %v", err)
+	}
+	for _, excess := range []int64{1, 12} {
+		over := cfg
+		over.MaxKeySize += excess
+		if err := over.Validate(); err == nil || !strings.Contains(err.Error(), "max-key-size plus max-message-size") {
+			t.Fatalf("excess %d: expected combined size error, got %v", excess, err)
+		}
 	}
 }
 

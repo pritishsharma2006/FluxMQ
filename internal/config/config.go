@@ -81,6 +81,11 @@ func (c Config) Validate() error {
 		responseHeader = 18
 	)
 	payload := c.MaxKeySize + c.MaxMessageSize
+	// The uint32 record length excludes its own four bytes.
+	const maxPayload int64 = math.MaxUint32 - (recordHeader - 4)
+	if payload > maxPayload {
+		return fmt.Errorf("max-key-size plus max-message-size must not exceed %d bytes", maxPayload)
+	}
 	if c.SegmentSize < payload+recordHeader {
 		return fmt.Errorf("segment-size must be at least %d bytes for one keyed record", payload+recordHeader)
 	}
