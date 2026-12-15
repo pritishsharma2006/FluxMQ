@@ -34,12 +34,18 @@ type Segment struct {
 // OpenSegment creates a new file or verifies every record in an existing
 // file before permitting appends. It never truncates or repairs a file.
 func OpenSegment(path string, codec Codec) (*Segment, error) {
-	return openSegment(path, codec, os.O_CREATE, nil)
+	s, err := openSegmentFile(path, codec, os.O_CREATE)
+	if err != nil {
+		return nil, err
+	}
+	if pos, err := s.scan(nil); err != nil {
+		return nil, errors.Join(fmt.Errorf("verify %s at byte %d: %w", path, pos, err), s.Close())
+	}
+	return s, nil
 }
 
 // Partitions open existing files without creation or create exclusively.
-// visit lets them verify logical offsets in the same pass as the CRC checks.
-func openSegment(path string, codec Codec, createFlags int, visit func(Record, int64) error) (*Segment, error) {
+func openSegmentFile(path string, codec Codec, createFlags int) (*Segment, error) {
 	f, err := os.OpenFile(path, createFlags|os.O_RDWR|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, err
@@ -51,18 +57,23 @@ func openSegment(path string, codec Codec, createFlags int, visit func(Record, i
 	if !info.Mode().IsRegular() {
 		return nil, errors.Join(fmt.Errorf("%s is not a regular file", path), f.Close())
 	}
-	s := &Segment{file: f, identity: info, codec: codec, size: info.Size()}
+	return &Segment{file: f, identity: info, codec: codec, size: info.Size()}, nil
+}
+
+// scan runs before publication. It returns the end of the verified prefix,
+// including only records that passed both decoding and the visitor.
+func (s *Segment) scan(visit func(Record, int64) error) (int64, error) {
 	for pos := int64(0); pos < s.size; {
 		r, n, err := s.readAt(pos)
 		if err == nil && visit != nil {
 			err = visit(r, pos)
 		}
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("verify %s at byte %d: %w", path, pos, err), f.Close())
+			return pos, err
 		}
 		pos += int64(n)
 	}
-	return s, nil
+	return s.size, nil
 }
 
 // Size returns the last known physical byte count, including any bytes

@@ -37,6 +37,7 @@ type Partition struct {
 	segments      []partitionSegment // ascending bases, only the last is writable
 	next          uint64
 	failed        error
+	recovery      RecoveryReport
 }
 
 func segmentName(base uint64) string {
@@ -44,7 +45,7 @@ func segmentName(base uint64) string {
 }
 
 // OpenPartition creates a log starting at zero or validates the entire existing
-// log. Only the final segment may be empty. Only derived indexes are rebuilt.
+// log. Only the final segment may be empty or have a recoverable short tail.
 func OpenPartition(dir string, codec Codec, segmentSize int64) (*Partition, error) {
 	return OpenPartitionWithIndexInterval(dir, codec, segmentSize, DefaultIndexInterval)
 }
@@ -52,6 +53,10 @@ func OpenPartition(dir string, codec Codec, segmentSize int64) (*Partition, erro
 // OpenPartitionWithIndexInterval sets the sampling distance in bytes.
 // Changing the interval reconstructs any differing indexes on open.
 func OpenPartitionWithIndexInterval(dir string, codec Codec, segmentSize, interval int64) (*Partition, error) {
+	return openPartition(dir, codec, segmentSize, interval, openRecoveryFile)
+}
+
+func openPartition(dir string, codec Codec, segmentSize, interval int64, openRepair recoveryOpener) (*Partition, error) {
 	if interval <= 0 {
 		return nil, fmt.Errorf("%w: index interval must be positive", os.ErrInvalid)
 	}
@@ -82,7 +87,7 @@ func OpenPartitionWithIndexInterval(dir string, codec Codec, segmentSize, interv
 	}
 	// ReadDir sorts by name. Fixed-width decimal names sort by offset too.
 	for i, entry := range entries {
-		if err := p.loadSegment(entry, i == len(entries)-1); err != nil {
+		if err := p.loadSegment(entry, i == len(entries)-1, openRepair); err != nil {
 			return nil, errors.Join(err, p.Close())
 		}
 	}
@@ -96,31 +101,40 @@ func OpenPartitionWithIndexInterval(dir string, codec Codec, segmentSize, interv
 	return p, nil
 }
 
-func (p *Partition) loadSegment(entry os.DirEntry, last bool) error {
+func (p *Partition) loadSegment(entry os.DirEntry, last bool, openRepair recoveryOpener) error {
 	name := entry.Name()
 	// With no retention, the preceding records determine the only valid name.
 	base := p.next
 	if want := segmentName(base); name != want || !entry.Type().IsRegular() {
 		return fmt.Errorf("%w: expected regular file %q, got %q", ErrInvalidPartition, want, name)
 	}
-	var idx sparseIndex
-	seg, err := openSegment(filepath.Join(p.dir, name), p.codec, 0, func(r Record, pos int64) error {
+	path := filepath.Join(p.dir, name)
+	seg, err := openSegmentFile(path, p.codec, 0)
+	if err != nil {
+		return err
+	}
+	// Register the handle immediately so failed startup closes it too.
+	p.segments = append(p.segments, partitionSegment{base: base, seg: seg})
+	if seg.size > p.segmentSize {
+		return fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidPartition, name, p.segmentSize)
+	}
+	part := &p.segments[len(p.segments)-1]
+	pos, err := seg.scan(func(r Record, pos int64) error {
 		if r.Offset != p.next {
 			return fmt.Errorf("%w: record offset %d, expected %d", ErrInvalidPartition, r.Offset, p.next)
 		}
 		if p.next == math.MaxUint64 {
 			return ErrOffsetExhausted
 		}
-		idx.sample(r.Offset, pos, p.indexInterval)
+		part.index.sample(r.Offset, pos, p.indexInterval)
 		p.next++
 		return nil
 	})
-	if err != nil {
-		return err
+	if last && errors.Is(err, ErrIncompleteRecord) {
+		err = p.recoverTail(path, part, pos, openRepair)
 	}
-	p.segments = append(p.segments, partitionSegment{base: base, seg: seg, index: idx})
-	if seg.Size() > p.segmentSize {
-		return fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidPartition, name, p.segmentSize)
+	if err != nil {
+		return fmt.Errorf("verify %s at byte %d: %w", path, pos, err)
 	}
 	if !last && p.next == base {
 		return fmt.Errorf("%w: empty inactive segment %s", ErrInvalidPartition, name)
@@ -130,7 +144,7 @@ func (p *Partition) loadSegment(entry os.DirEntry, last bool) error {
 
 func (p *Partition) createActive() error {
 	path := filepath.Join(p.dir, segmentName(p.next))
-	seg, err := openSegment(path, p.codec, os.O_CREATE|os.O_EXCL, nil)
+	seg, err := openSegmentFile(path, p.codec, os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return err
 	}
