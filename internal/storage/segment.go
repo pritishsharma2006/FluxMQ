@@ -23,11 +23,12 @@ type segmentFile interface {
 // Segment serializes operations on one append-only file. The caller must
 // ensure exclusive ownership of the file across handles and processes.
 type Segment struct {
-	mu     sync.Mutex
-	file   segmentFile
-	codec  Codec
-	size   int64
-	failed error
+	mu       sync.Mutex
+	file     segmentFile
+	identity os.FileInfo // From the open handle. Its size may become stale.
+	codec    Codec
+	size     int64
+	failed   error
 }
 
 // OpenSegment creates a new file or verifies every record in an existing
@@ -38,7 +39,7 @@ func OpenSegment(path string, codec Codec) (*Segment, error) {
 
 // Partitions open existing files without creation or create exclusively.
 // visit lets them verify logical offsets in the same pass as the CRC checks.
-func openSegment(path string, codec Codec, createFlags int, visit func(Record) error) (*Segment, error) {
+func openSegment(path string, codec Codec, createFlags int, visit func(Record, int64) error) (*Segment, error) {
 	f, err := os.OpenFile(path, createFlags|os.O_RDWR|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, err
@@ -50,11 +51,11 @@ func openSegment(path string, codec Codec, createFlags int, visit func(Record) e
 	if !info.Mode().IsRegular() {
 		return nil, errors.Join(fmt.Errorf("%s is not a regular file", path), f.Close())
 	}
-	s := &Segment{file: f, codec: codec, size: info.Size()}
+	s := &Segment{file: f, identity: info, codec: codec, size: info.Size()}
 	for pos := int64(0); pos < s.size; {
 		r, n, err := s.readAt(pos)
 		if err == nil && visit != nil {
-			err = visit(r)
+			err = visit(r, pos)
 		}
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("verify %s at byte %d: %w", path, pos, err), f.Close())

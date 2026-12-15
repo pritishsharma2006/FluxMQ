@@ -20,20 +20,23 @@ var (
 )
 
 type partitionSegment struct {
-	base uint64
-	seg  *Segment
+	base     uint64
+	seg      *Segment
+	index    sparseIndex
+	indexErr error
 }
 
 // Partition owns a dedicated directory and its segment handles exclusively.
 // Take the partition lock before any segment lock, never the reverse.
 type Partition struct {
-	mu          sync.Mutex
-	dir         string
-	codec       Codec
-	segmentSize int64
-	segments    []partitionSegment // ascending bases, only the last is writable
-	next        uint64
-	failed      error
+	mu            sync.Mutex
+	dir           string
+	codec         Codec
+	segmentSize   int64
+	indexInterval int64
+	segments      []partitionSegment // ascending bases, only the last is writable
+	next          uint64
+	failed        error
 }
 
 func segmentName(base uint64) string {
@@ -41,8 +44,17 @@ func segmentName(base uint64) string {
 }
 
 // OpenPartition creates a log starting at zero or validates the entire existing
-// log. Only the final segment may be empty. No existing file is repaired.
+// log. Only the final segment may be empty. Only derived indexes are rebuilt.
 func OpenPartition(dir string, codec Codec, segmentSize int64) (*Partition, error) {
+	return OpenPartitionWithIndexInterval(dir, codec, segmentSize, DefaultIndexInterval)
+}
+
+// OpenPartitionWithIndexInterval sets the sampling distance in bytes.
+// Changing the interval reconstructs any differing indexes on open.
+func OpenPartitionWithIndexInterval(dir string, codec Codec, segmentSize, interval int64) (*Partition, error) {
+	if interval <= 0 {
+		return nil, fmt.Errorf("%w: index interval must be positive", os.ErrInvalid)
+	}
 	if dir == "" || segmentSize < RecordOverhead {
 		return nil, fmt.Errorf("%w: need a directory and segment size >= %d", os.ErrInvalid, RecordOverhead)
 	}
@@ -57,16 +69,28 @@ func OpenPartition(dir string, codec Codec, segmentSize int64) (*Partition, erro
 	if err != nil {
 		return nil, err
 	}
-	p := &Partition{dir: dir, codec: codec, segmentSize: segmentSize}
+	entries, err = partitionLogs(entries)
+	if err != nil {
+		return nil, err
+	}
+	p := &Partition{dir: dir, codec: codec, segmentSize: segmentSize, indexInterval: interval}
 	if len(entries) == 0 {
 		if err := p.createActive(); err != nil {
 			return nil, err
 		}
+		return p, nil
 	}
 	// ReadDir sorts by name. Fixed-width decimal names sort by offset too.
 	for i, entry := range entries {
 		if err := p.loadSegment(entry, i == len(entries)-1); err != nil {
 			return nil, errors.Join(err, p.Close())
+		}
+	}
+	for i := range p.segments {
+		part := &p.segments[i]
+		path := filepath.Join(dir, indexName(part.base))
+		if err := part.index.reconcile(path); err != nil {
+			part.disableIndex(err)
 		}
 	}
 	return p, nil
@@ -79,20 +103,22 @@ func (p *Partition) loadSegment(entry os.DirEntry, last bool) error {
 	if want := segmentName(base); name != want || !entry.Type().IsRegular() {
 		return fmt.Errorf("%w: expected regular file %q, got %q", ErrInvalidPartition, want, name)
 	}
-	seg, err := openSegment(filepath.Join(p.dir, name), p.codec, 0, func(r Record) error {
+	var idx sparseIndex
+	seg, err := openSegment(filepath.Join(p.dir, name), p.codec, 0, func(r Record, pos int64) error {
 		if r.Offset != p.next {
 			return fmt.Errorf("%w: record offset %d, expected %d", ErrInvalidPartition, r.Offset, p.next)
 		}
 		if p.next == math.MaxUint64 {
 			return ErrOffsetExhausted
 		}
+		idx.sample(r.Offset, pos, p.indexInterval)
 		p.next++
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	p.segments = append(p.segments, partitionSegment{base, seg})
+	p.segments = append(p.segments, partitionSegment{base: base, seg: seg, index: idx})
 	if seg.Size() > p.segmentSize {
 		return fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidPartition, name, p.segmentSize)
 	}
@@ -108,7 +134,36 @@ func (p *Partition) createActive() error {
 	if err != nil {
 		return err
 	}
-	p.segments = append(p.segments, partitionSegment{p.next, seg})
+	part := partitionSegment{base: p.next, seg: seg}
+	f, err := os.OpenFile(filepath.Join(p.dir, indexName(p.next)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err == nil {
+		err = f.Close()
+	}
+	if err != nil {
+		part.disableIndex(err)
+	}
+	p.segments = append(p.segments, part)
+	return nil
+}
+
+func (part *partitionSegment) disableIndex(err error) {
+	part.index = nil
+	part.indexErr = fmt.Errorf("index for segment %d: %w", part.base, err)
+}
+
+// IndexError reports the first degraded segment, or nil if all are indexed.
+// Index failures leave the partition usable with sequential reads until reopen.
+func (p *Partition) IndexError() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.status(); err != nil {
+		return err
+	}
+	for _, part := range p.segments {
+		if part.indexErr != nil {
+			return part.indexErr
+		}
+	}
 	return nil
 }
 
@@ -150,18 +205,26 @@ func (p *Partition) Append(r Record) (uint64, error) {
 	if err != nil || int64(n) > p.segmentSize {
 		return 0, ErrRecordTooLarge
 	}
-	active := p.segments[len(p.segments)-1].seg
-	if int64(n) > p.segmentSize-active.Size() {
+	active := &p.segments[len(p.segments)-1]
+	if int64(n) > p.segmentSize-active.seg.Size() {
 		if err := p.createActive(); err != nil {
 			return 0, p.fail(err)
 		}
-		active = p.segments[len(p.segments)-1].seg
+		active = &p.segments[len(p.segments)-1]
 	}
 	r.Offset = p.next
-	if _, err := active.Append(r); err != nil {
+	pos, err := active.seg.Append(r)
+	if err != nil {
 		return 0, p.fail(err)
 	}
 	p.next++
+	// Never turn an already synchronized append into a retryable failure.
+	if active.indexErr == nil && active.index.sample(r.Offset, pos, p.indexInterval) {
+		path := filepath.Join(p.dir, indexName(active.base))
+		if err := active.index.persistLast(path, p.segments); err != nil {
+			active.disableIndex(err)
+		}
+	}
 	return r.Offset, nil
 }
 
@@ -206,8 +269,12 @@ func (p *Partition) Fetch(offset uint64, maxRecords, maxBytes int) ([]Record, er
 		if i+1 < len(p.segments) {
 			end = p.segments[i+1].base
 		}
-		var pos int64
-		for expected := part.base; expected < end; expected++ {
+		start, ok := part.index.floor(offset)
+		if !ok {
+			start = indexEntry{offset: part.base}
+		}
+		pos := start.pos
+		for expected := start.offset; expected < end; expected++ {
 			r, n, err := part.seg.ReadAt(pos)
 			if err != nil {
 				return nil, p.fail(fmt.Errorf("segment %d byte %d: %w", part.base, pos, err))

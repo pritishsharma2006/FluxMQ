@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -47,8 +48,18 @@ func checkFiles(t *testing.T, dir string, want map[string]int64) {
 		}
 		got[entry.Name()] = info.Size()
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("files %v, want %v", got, want)
+	// These fixtures are smaller than the default sampling interval.
+	expected := make(map[string]int64)
+	for name, size := range want {
+		expected[name] = size
+		index := strings.TrimSuffix(name, ".log") + ".index"
+		expected[index] = 0
+		if size >= RecordOverhead {
+			expected[index] = 16
+		}
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("files %v, want %v", got, expected)
 	}
 }
 
