@@ -33,7 +33,13 @@ type Segment struct {
 // OpenSegment creates a new file or verifies every record in an existing
 // file before permitting appends. It never truncates or repairs a file.
 func OpenSegment(path string, codec Codec) (*Segment, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
+	return openSegment(path, codec, os.O_CREATE, nil)
+}
+
+// Partitions open existing files without creation or create exclusively.
+// visit lets them verify logical offsets in the same pass as the CRC checks.
+func openSegment(path string, codec Codec, createFlags int, visit func(Record) error) (*Segment, error) {
+	f, err := os.OpenFile(path, createFlags|os.O_RDWR|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +52,10 @@ func OpenSegment(path string, codec Codec) (*Segment, error) {
 	}
 	s := &Segment{file: f, codec: codec, size: info.Size()}
 	for pos := int64(0); pos < s.size; {
-		_, n, err := s.readAt(pos)
+		r, n, err := s.readAt(pos)
+		if err == nil && visit != nil {
+			err = visit(r)
+		}
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("verify %s at byte %d: %w", path, pos, err), f.Close())
 		}
