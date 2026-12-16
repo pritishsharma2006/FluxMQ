@@ -17,6 +17,7 @@ var (
 	ErrInvalidName        = errors.New("invalid topic name")
 	ErrInvalidCount       = errors.New("invalid partition count")
 	ErrTopicExists        = errors.New("topic already exists")
+	ErrResourceLimit      = errors.New("broker resource limit reached")
 	ErrTopicNotFound      = errors.New("topic not found")
 	ErrInvalidPartitionID = errors.New("invalid partition ID")
 )
@@ -29,11 +30,15 @@ type managedTopic struct {
 // TopicManager requires exclusive ownership of its data directory. The lock
 // order is manager, partition, segment. A nil topics map means closed.
 type TopicManager struct {
-	mu          sync.RWMutex
-	root        string
-	codec       storage.Codec
-	segmentSize int64
-	topics      map[string]managedTopic
+	mu                            sync.RWMutex
+	root                          string
+	codec                         storage.Codec
+	segmentSize                   int64
+	topics                        map[string]managedTopic
+	maxTopics, maxTotalPartitions int
+	published, totalPartitions    int
+	maxResponse                   int64
+	fetchSlots                    chan struct{}
 }
 
 // OpenTopicManager validates every published layout before opening logs.
@@ -61,6 +66,7 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 		return nil, err
 	}
 	var catalog []Topic
+	total := 0
 	for _, e := range entries {
 		name := e.Name()
 		if !e.IsDir() {
@@ -76,13 +82,23 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 		if err != nil {
 			return nil, fmt.Errorf("topic %q: %w", name, err)
 		}
+		if len(catalog) >= cfg.MaxTopics || t.PartitionCount > cfg.MaxTotalPartitions-total {
+			return nil, fmt.Errorf("%w: published catalog exceeds configured topic or partition limit", ErrResourceLimit)
+		}
+		total += t.PartitionCount
 		catalog = append(catalog, t)
 	}
 	m := &TopicManager{
-		root:        root,
-		segmentSize: cfg.SegmentSize,
-		codec:       storage.Codec{MaxKeySize: uint32(cfg.MaxKeySize), MaxValueSize: uint32(cfg.MaxMessageSize)},
-		topics:      make(map[string]managedTopic),
+		root:               root,
+		segmentSize:        cfg.SegmentSize,
+		codec:              storage.Codec{MaxKeySize: uint32(cfg.MaxKeySize), MaxValueSize: uint32(cfg.MaxMessageSize)},
+		topics:             make(map[string]managedTopic),
+		maxTopics:          cfg.MaxTopics,
+		maxTotalPartitions: cfg.MaxTotalPartitions,
+		published:          len(catalog),
+		totalPartitions:    total,
+		maxResponse:        cfg.MaxResponseSize,
+		fetchSlots:         make(chan struct{}, 8),
 	}
 	for _, t := range catalog {
 		if err := m.load(t); err != nil {
@@ -133,6 +149,9 @@ func (m *TopicManager) Create(name string, count int) error {
 	if _, ok := m.topics[name]; ok {
 		return fmt.Errorf("%w: %s", ErrTopicExists, name)
 	}
+	if m.published >= m.maxTopics || count > m.maxTotalPartitions-m.totalPartitions {
+		return ErrResourceLimit
+	}
 	dest := filepath.Join(m.root, name)
 	if _, err := os.Lstat(dest); err == nil {
 		return fmt.Errorf("%w: %s", ErrTopicExists, name)
@@ -158,6 +177,9 @@ func (m *TopicManager) Create(name string, count int) error {
 	if err := os.Rename(stage, dest); err != nil {
 		return err
 	}
+	// Charge publication even if reopening fails. The directory is authoritative.
+	m.published++
+	m.totalPartitions += count
 	// Reopen at final paths so rotation and indexing use the published directory.
 	if err := m.load(t); err != nil {
 		return fmt.Errorf("topic %q published but unavailable; reopen manager: %w", name, err)

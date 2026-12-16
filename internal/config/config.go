@@ -13,18 +13,20 @@ import (
 )
 
 type Config struct {
-	BrokerID        string
-	ListenAddr      string
-	DataDir         string
-	SegmentSize     int64
-	MaxMessageSize  int64
-	MaxKeySize      int64
-	MaxRequestSize  int64
-	MaxResponseSize int64
-	MaxConnections  int
-	FrameBudget     int64
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
+	BrokerID           string
+	ListenAddr         string
+	DataDir            string
+	SegmentSize        int64
+	MaxMessageSize     int64
+	MaxKeySize         int64
+	MaxRequestSize     int64
+	MaxResponseSize    int64
+	MaxConnections     int
+	MaxTopics          int
+	MaxTotalPartitions int
+	FrameBudget        int64
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
 }
 
 // RegisterFlags binds settings to fs. Call Validate after parsing.
@@ -39,6 +41,8 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 	fs.Int64Var(&c.MaxRequestSize, "max-request-size", 2<<20, "maximum request frame in bytes")
 	fs.Int64Var(&c.MaxResponseSize, "max-response-size", 4<<20, "maximum response frame in bytes")
 	fs.IntVar(&c.MaxConnections, "max-connections", 128, "maximum concurrent TCP connections")
+	fs.IntVar(&c.MaxTopics, "max-topics", 128, "maximum published topics")
+	fs.IntVar(&c.MaxTotalPartitions, "max-total-partitions", 256, "maximum published partitions across all topics")
 	fs.Int64Var(&c.FrameBudget, "frame-budget", 64<<20, "aggregate frame buffer budget in bytes")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", 10*time.Second, "deadline for one complete request including idle time")
 	fs.DurationVar(&c.WriteTimeout, "write-timeout", 10*time.Second, "deadline for one complete response write")
@@ -66,6 +70,12 @@ func (c Config) Validate() error {
 	}
 	if c.MaxConnections <= 0 {
 		return fmt.Errorf("max-connections must be positive")
+	}
+	if c.MaxTopics < 1 || c.MaxTopics > math.MaxUint16 {
+		return fmt.Errorf("max-topics must be between 1 and 65535")
+	}
+	if c.MaxTotalPartitions < 1 {
+		return fmt.Errorf("max-total-partitions must be positive")
 	}
 	if c.ReadTimeout <= 0 {
 		return fmt.Errorf("read-timeout must be positive")

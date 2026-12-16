@@ -234,6 +234,11 @@ func (s *Server) exchange(conn net.Conn) error {
 	if err != nil {
 		status, payload = protocol.StatusInternalError, nil
 	}
+	// A handler may reserve a success reply before a durable operation fails.
+	// Keep the reservation until return, but send only the error header.
+	if status != protocol.StatusOK {
+		payload = nil
+	}
 	if err := conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout)); err != nil {
 		return err
 	}

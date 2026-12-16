@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+
+	"github.com/pritishsharma2006/FluxMQ/internal/protocol"
 )
 
 const (
@@ -16,16 +18,10 @@ const (
 	metadataFile    = "metadata.json"
 	maxMetadataSize = 1024
 	// MaxPartitions bounds the number of eagerly opened partitions per topic.
-	MaxPartitions = 64
+	MaxPartitions = protocol.MaxPartitions
 )
 
-// Lowercase ASCII gives Linux and Windows the same namespace. No extensions,
-// separators, trailing dots, whitespace or Windows device names are allowed.
-var (
-	topicName   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-	deviceName  = regexp.MustCompile(`^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
-	stagingName = regexp.MustCompile(`^\.creating-[0-9]+$`)
-)
+var stagingName = regexp.MustCompile(`^\.creating-[0-9]+$`)
 
 // Topic is a snapshot of versioned metadata, safe for callers to modify.
 type Topic struct {
@@ -35,7 +31,7 @@ type Topic struct {
 }
 
 func validateName(name string) error {
-	if !topicName.MatchString(name) || deviceName.MatchString(name) {
+	if !protocol.ValidTopicName(name) {
 		return fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}
 	return nil

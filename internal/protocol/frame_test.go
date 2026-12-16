@@ -91,7 +91,7 @@ func TestEmptyAndCodes(t *testing.T) {
 			if err != nil || n != 16+len(payload) || r.Version != 1 || r.Operation != op || r.CorrelationID != 0 || !bytes.Equal(r.Payload, payload) {
 				t.Fatal(r, n, err)
 			}
-			for status := StatusOK; status <= StatusUnsupportedOperation; status++ {
+			for status := StatusOK; status <= StatusStorageFailure; status++ {
 				res := Response{Version, op, math.MaxUint64, status, payload}
 				b, err := testCodec.EncodeResponse(res)
 				if err != nil {
@@ -191,7 +191,7 @@ func TestInvalidFields(t *testing.T) {
 		value  uint16
 		want   error
 	}{
-		{4, 0, ErrUnsupportedVersion}, {4, 2, ErrUnsupportedVersion}, {6, 0, ErrInvalidOperation}, {6, 65535, ErrInvalidOperation}, {16, 7, ErrInvalidStatus}, {16, 65535, ErrInvalidStatus},
+		{4, 0, ErrUnsupportedVersion}, {4, 2, ErrUnsupportedVersion}, {6, 0, ErrInvalidOperation}, {6, 65535, ErrInvalidOperation}, {16, 11, ErrInvalidStatus}, {16, 65535, ErrInvalidStatus},
 	} {
 		a := golden(t, "0000000c000100010000000000000000")
 		b := golden(t, "0000000e0001000100000000000000000000")

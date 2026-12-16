@@ -48,6 +48,10 @@ const (
 	StatusTopicExists          Status = 4
 	StatusInternalError        Status = 5
 	StatusUnsupportedOperation Status = 6
+	StatusOffsetOutOfRange     Status = 7
+	StatusFetchTooSmall        Status = 8
+	StatusResourceLimit        Status = 9
+	StatusStorageFailure       Status = 10
 )
 
 // Callers can use errors.Is to distinguish truncation, impossible framing,
@@ -102,7 +106,7 @@ func validate(version uint16, op Operation, status Status) error {
 	if op < OpProduce || op > OpListTopics {
 		return fmt.Errorf("%w: %d", ErrInvalidOperation, op)
 	}
-	if status > StatusUnsupportedOperation {
+	if status > StatusStorageFailure {
 		return fmt.Errorf("%w: %d", ErrInvalidStatus, status)
 	}
 	return nil

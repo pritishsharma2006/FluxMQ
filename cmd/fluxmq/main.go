@@ -11,8 +11,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/pritishsharma2006/FluxMQ/internal/broker"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
-	"github.com/pritishsharma2006/FluxMQ/internal/protocol"
 	"github.com/pritishsharma2006/FluxMQ/internal/server"
 )
 
@@ -32,12 +32,20 @@ func main() {
 	}
 }
 
-func run(cfg config.Config) error {
+func run(cfg config.Config) (result error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s, err := server.New(cfg, func(context.Context, protocol.Request, func(int) ([]byte, error)) (protocol.Status, error) {
-		return protocol.StatusUnsupportedOperation, nil
-	})
+	manager, err := broker.OpenTopicManager(cfg)
+	if err != nil {
+		return fmt.Errorf("open standalone broker: %w", err)
+	}
+	defer func() {
+		result = errors.Join(result, manager.Close())
+		if result == nil {
+			log.Print("FluxMQ standalone broker stopped")
+		}
+	}()
+	s, err := server.New(cfg, manager.Handle)
 	if err != nil {
 		return err
 	}
@@ -46,7 +54,7 @@ func run(cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("start TCP transport: %w", err)
 	}
-	log.Printf("FluxMQ %s listening on %s (TCP transport only, broker operations unsupported)", cfg.BrokerID, ln.Addr())
+	log.Printf("FluxMQ standalone broker %s listening on %s (unauthenticated TCP, trusted networks only)", cfg.BrokerID, ln.Addr())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ln) }()
 	select {
@@ -57,9 +65,6 @@ func run(cfg config.Config) error {
 		if errors.Is(err, net.ErrClosed) {
 			err = nil
 		}
-	}
-	if err == nil {
-		log.Print("FluxMQ TCP transport stopped")
 	}
 	return err
 }
