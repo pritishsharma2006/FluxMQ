@@ -1,7 +1,7 @@
 # FluxMQ
 
 FluxMQ is a standalone Go message broker with persistent partition logs.
-CP-10 supports Create Topic, List Topics, single-record Produce and immediate
+CP-11 adds a public Go SDK for Create Topic, List Topics, single-record Produce and immediate
 Fetch over binary TCP. It has no authentication, TLS, replication, consumer
 offset tracking, retention or deduplication.
 
@@ -43,6 +43,141 @@ published topics and opens their partitions before listening. On shutdown it
 cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
+
+## Go SDK
+
+Use Go 1.25.5 or later. Until the SDK is published, use a local checkout
+containing `client/`. From the repository root, start the broker in one
+terminal using `go run ./cmd/fluxmq`. In a second terminal, create a separate
+application directory outside the checkout and run these commands there.
+Replace the example path with the absolute path of your local FluxMQ checkout.
+
+```sh
+go mod init example.com/orders
+go mod edit "-replace=github.com/pritishsharma2006/FluxMQ=/absolute/path/to/FluxMQ"
+```
+
+Save this as `main.go`, then run `go mod tidy` and `go run .`. Set
+`FLUXMQ_ADDR` if the broker uses a different address. Each run appends a
+new message. The example accepts an existing orders topic.
+
+```go
+package main
+
+import (
+    "context"
+    "errors"
+    "fmt"
+    "log"
+    "os"
+    "time"
+
+    "github.com/pritishsharma2006/FluxMQ/client"
+)
+
+func main() {
+    if err := run(); err != nil {
+        if errors.Is(err, client.ErrUncertain) {
+            log.Print("Mutation may have succeeded. Check broker state before retrying.")
+        }
+        log.Fatal(err)
+    }
+}
+
+func run() error {
+    cfg := client.DefaultConfig()
+    if addr := os.Getenv("FLUXMQ_ADDR"); addr != "" {
+        cfg.Address = addr
+    }
+    cfg.RequestTimeout = 5 * time.Second
+    ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+    defer cancel()
+
+    c, err := client.Dial(ctx, cfg)
+    if err != nil {
+        return err
+    }
+    defer c.Close()
+
+    err = c.CreateTopic(ctx, "orders", 2)
+    var brokerErr *client.BrokerError
+    if err != nil && (!errors.As(err, &brokerErr) || brokerErr.Status != client.StatusTopicExists) {
+        return err
+    }
+    topics, err := c.ListTopics(ctx)
+    if err != nil {
+        return err
+    }
+    fmt.Println("topics", topics)
+
+    ack, err := c.Produce(ctx, "orders", client.AutoPartition, []byte("a"), []byte("paid"))
+    if err != nil {
+        return err
+    }
+    batch, err := c.Fetch(ctx, client.FetchRequest{
+        Topic: "orders", Partition: ack.Partition, Offset: ack.Offset,
+        MaxRecords: 1, MaxBytes: 4096,
+    })
+    if err != nil {
+        return err
+    }
+    if len(batch.Records) != 1 {
+        return errors.New("expected one record")
+    }
+    fmt.Printf("partition %d offset %d value %s next %d\n",
+        ack.Partition, ack.Offset, batch.Records[0].Value, batch.NextOffset)
+    return nil
+}
+```
+
+### SDK reference
+
+```go
+func DefaultConfig() Config
+func Dial(ctx context.Context, cfg Config) (*Client, error)
+func (c *Client) Close() error
+func (c *Client) CreateTopic(ctx context.Context, name string, partitions uint16) error
+func (c *Client) ListTopics(ctx context.Context) ([]Topic, error)
+func (c *Client) Produce(ctx context.Context, topic string, partition uint16, key, value []byte) (ProduceResult, error)
+func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
+```
+
+- Start with `DefaultConfig()`. The address is `127.0.0.1:7101`, dial timeout
+  5 seconds, and request timeout 10 seconds including waiting for the connection.
+  `MaxRequestSize`, `MaxResponseSize`, `MaxKeySize` and `MaxValueSize` default
+  to 2 MiB, 4 MiB, 64 KiB and 1 MiB. Match custom broker limits explicitly.
+  Sizes are bytes. The earlier of the caller and SDK deadlines applies.
+- One client owns one persistent TCP connection. Concurrent operations serialize
+  through response validation. Use separate clients for parallel exchanges.
+  IDs start at 1 and wrap from the largest uint64 to 0. Only one is in flight.
+  Closing is safe to repeat and interrupts I/O. Cancellation before sending
+  leaves the connection available. A failed exchange retires it on transport
+  or protocol errors. A validated reply wins a race with cancellation.
+- `Topic` contains Name and Partitions. `ProduceResult` contains Partition and
+  Offset. Supply a zero-based partition or `client.AutoPartition`. Pass nil for
+  an absent key and `[]byte{}` for a present-empty one. The broker chooses
+  automatic routing, timestamps and offsets. Keep inputs unchanged until return.
+- `FetchResult` contains Records and NextOffset. Each `Record` contains Offset,
+  TimestampMS, Key and Value. Use NextOffset in the next explicit Fetch.
+  MaxBytes is capped at the client's response limit. The SDK keeps no consumer
+  position. Returned data survives later operations and Close. A retained slice
+  can keep its whole response buffer alive. Copy small fields for long-term use.
+  Each client bounds frames independently. Allow for slice growth, decoded
+  descriptors, caller-retained results and other clients outside the broker's
+  aggregate frame budget.
+- Use `errors.Is` with `ErrConfig`, `ErrInvalidArgument`, `ErrClosed`,
+  `ErrConnection`, `ErrProtocol`, `context.Canceled` or `context.DeadlineExceeded`.
+  Use `errors.As` with `*client.BrokerError` for a validated status (codes below).
+  Such replies keep the connection usable. A rejected duplicate has status
+  `client.StatusTopicExists`.
+- **Check `client.ErrUncertain` first for Produce and CreateTopic.** Before any
+  bytes are written these operations can fail without changing broker state.
+  Once any bytes are sent, a missing or invalid reply leaves the outcome
+  uncertain. Storage or internal failure replies also carry this marker
+  because writes or publication may already have occurred. A successful
+  Produce acknowledges a synchronized standalone append. There is no automatic
+  retry, reconnect, pooling, background polling or exactly-once guarantee.
+  Dial a new client explicitly after a broken connection.
 
 ## Standalone API v1
 

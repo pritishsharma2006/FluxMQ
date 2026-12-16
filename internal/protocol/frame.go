@@ -117,6 +117,21 @@ func (c Codec) EncodeRequest(r Request) ([]byte, error) {
 	return encode(r, StatusOK, RequestHeaderSize, c.MaxRequestSize)
 }
 
+// RequestHeader validates an already encoded payload's frame without making
+// a second copy. Write the header and r.Payload under one exchange lock.
+func (c Codec) RequestHeader(r Request) ([RequestHeaderSize]byte, error) {
+	var header [RequestHeaderSize]byte
+	n, err := size(uint64(len(r.Payload))+RequestHeaderSize, RequestHeaderSize, c.MaxRequestSize)
+	if err != nil {
+		return header, err
+	}
+	if err := validate(r.Version, r.Operation, StatusOK); err != nil {
+		return header, err
+	}
+	putHeader(header[:], n, r, StatusOK)
+	return header, nil
+}
+
 func (c Codec) EncodeResponse(r Response) ([]byte, error) {
 	return encode(Request{r.Version, r.Operation, r.CorrelationID, r.Payload}, r.Status, ResponseHeaderSize, c.MaxResponseSize)
 }
