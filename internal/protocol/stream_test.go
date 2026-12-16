@@ -9,6 +9,21 @@ import (
 	"testing/iotest"
 )
 
+func TestRequestHeaderOnly(t *testing.T) {
+	b := golden(t, "0000000f000100010123456789abcdef00ff80")
+	src := bytes.NewReader(b)
+	r, n, err := testCodec.ReadRequestHeader(src)
+	if err != nil || r.Payload != nil || n != 3 || src.Len() != 3 || r.CorrelationID != 0x0123456789abcdef || r.Operation != OpProduce {
+		t.Fatal(r, n, err, src.Len())
+	}
+	b[0] = 255
+	src.Reset(b)
+	_, n, err = testCodec.ReadRequestHeader(src)
+	if !errors.Is(err, ErrFrameTooLarge) || n != 0 || src.Len() != len(b)-4 {
+		t.Fatal(n, err, src.Len())
+	}
+}
+
 func TestTruncation(t *testing.T) {
 	for _, response := range []bool{false, true} {
 		wire := golden(t, "0000000f000100010123456789abcdef00ff80")

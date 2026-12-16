@@ -41,12 +41,13 @@ const (
 type Status uint16
 
 const (
-	StatusOK               Status = 0
-	StatusInvalidRequest   Status = 1
-	StatusTopicNotFound    Status = 2
-	StatusInvalidPartition Status = 3
-	StatusTopicExists      Status = 4
-	StatusInternalError    Status = 5
+	StatusOK                   Status = 0
+	StatusInvalidRequest       Status = 1
+	StatusTopicNotFound        Status = 2
+	StatusInvalidPartition     Status = 3
+	StatusTopicExists          Status = 4
+	StatusInternalError        Status = 5
+	StatusUnsupportedOperation Status = 6
 )
 
 // Callers can use errors.Is to distinguish truncation, impossible framing,
@@ -101,7 +102,7 @@ func validate(version uint16, op Operation, status Status) error {
 	if op < OpProduce || op > OpListTopics {
 		return fmt.Errorf("%w: %d", ErrInvalidOperation, op)
 	}
-	if status > StatusInternalError {
+	if status > StatusUnsupportedOperation {
 		return fmt.Errorf("%w: %d", ErrInvalidStatus, status)
 	}
 	return nil
@@ -125,15 +126,19 @@ func encode(r Request, status Status, header int, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	b := make([]byte, n)
+	putHeader(b[:header], n, r, status)
+	copy(b[header:], r.Payload)
+	return b, nil
+}
+
+func putHeader(b []byte, n int, r Request, status Status) {
 	binary.BigEndian.PutUint32(b[:4], uint32(n-prefixSize))
 	binary.BigEndian.PutUint16(b[4:6], r.Version)
 	binary.BigEndian.PutUint16(b[6:8], uint16(r.Operation))
 	binary.BigEndian.PutUint64(b[8:16], r.CorrelationID)
-	if header == ResponseHeaderSize {
+	if len(b) == ResponseHeaderSize {
 		binary.BigEndian.PutUint16(b[16:18], uint16(status))
 	}
-	copy(b[header:], r.Payload)
-	return b, nil
 }
 
 // DecodeRequest and DecodeResponse consume exactly one frame (zero bytes on

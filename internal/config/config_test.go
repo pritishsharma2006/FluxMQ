@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 func parse(args ...string) (Config, error) {
@@ -27,6 +28,7 @@ func TestDefaults(t *testing.T) {
 		BrokerID: "broker-1", ListenAddr: "127.0.0.1:7101", DataDir: "data",
 		SegmentSize: 4194304, MaxMessageSize: 1048576, MaxKeySize: 65536,
 		MaxRequestSize: 2097152, MaxResponseSize: 4194304, MaxConnections: 128,
+		FrameBudget: 64 << 20, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -36,7 +38,8 @@ func TestDefaults(t *testing.T) {
 func TestCustomConfig(t *testing.T) {
 	got, err := parse("-broker-id=node-2", "-listen=[::1]:7102", "-data-dir", `C:\FluxMQ Data\node-2`,
 		"-segment-size=8192", "-max-message-size=1024", "-max-key-size=128",
-		"-max-request-size=2048", "-max-response-size=4096", "-max-connections=8")
+		"-max-request-size=2048", "-max-response-size=4096", "-max-connections=8",
+		"-frame-budget=8192", "-read-timeout=2s", "-write-timeout=1s")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +47,7 @@ func TestCustomConfig(t *testing.T) {
 		BrokerID: "node-2", ListenAddr: "[::1]:7102", DataDir: `C:\FluxMQ Data\node-2`,
 		SegmentSize: 8192, MaxMessageSize: 1024, MaxKeySize: 128,
 		MaxRequestSize: 2048, MaxResponseSize: 4096, MaxConnections: 8,
+		FrameBudget: 8192, ReadTimeout: 2 * time.Second, WriteTimeout: time.Second,
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -91,6 +95,9 @@ func TestInvalidConfig(t *testing.T) {
 		{"-listen=localhost:0", "listen"},
 		{"-listen=localhost:65536", "listen"},
 		{"-max-connections=0", "max-connections"},
+		{"-frame-budget=33", "frame-budget"},
+		{"-read-timeout=0", "read-timeout"},
+		{"-write-timeout=-1s", "write-timeout"},
 		{"-max-connections=-1", "max-connections"},
 		{"-max-connections=many", "max-connections"},
 		{"-segment-size=0", "segment-size"},

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -21,6 +22,9 @@ type Config struct {
 	MaxRequestSize  int64
 	MaxResponseSize int64
 	MaxConnections  int
+	FrameBudget     int64
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
 }
 
 // RegisterFlags binds settings to fs. Call Validate after parsing.
@@ -35,6 +39,9 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 	fs.Int64Var(&c.MaxRequestSize, "max-request-size", 2<<20, "maximum request frame in bytes")
 	fs.Int64Var(&c.MaxResponseSize, "max-response-size", 4<<20, "maximum response frame in bytes")
 	fs.IntVar(&c.MaxConnections, "max-connections", 128, "maximum concurrent TCP connections")
+	fs.Int64Var(&c.FrameBudget, "frame-budget", 64<<20, "aggregate frame buffer budget in bytes")
+	fs.DurationVar(&c.ReadTimeout, "read-timeout", 10*time.Second, "deadline for one complete request including idle time")
+	fs.DurationVar(&c.WriteTimeout, "write-timeout", 10*time.Second, "deadline for one complete response write")
 	return c
 }
 
@@ -60,6 +67,12 @@ func (c Config) Validate() error {
 	if c.MaxConnections <= 0 {
 		return fmt.Errorf("max-connections must be positive")
 	}
+	if c.ReadTimeout <= 0 {
+		return fmt.Errorf("read-timeout must be positive")
+	}
+	if c.WriteTimeout <= 0 {
+		return fmt.Errorf("write-timeout must be positive")
+	}
 	// Bound lengths before summing them so oversized inputs cannot wrap.
 	for _, limit := range []struct {
 		name string
@@ -83,6 +96,9 @@ func (c Config) Validate() error {
 	payload := c.MaxKeySize + c.MaxMessageSize
 	// The uint32 record length excludes its own four bytes.
 	const maxPayload int64 = math.MaxUint32 - (recordHeader - 4)
+	if c.FrameBudget < requestHeader+responseHeader {
+		return fmt.Errorf("frame-budget must fit at least one request and response header")
+	}
 	if payload > maxPayload {
 		return fmt.Errorf("max-key-size plus max-message-size must not exceed %d bytes", maxPayload)
 	}
