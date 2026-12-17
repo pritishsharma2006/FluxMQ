@@ -13,6 +13,7 @@ import (
 
 	"github.com/pritishsharma2006/FluxMQ/internal/broker"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
+	"github.com/pritishsharma2006/FluxMQ/internal/replication"
 	"github.com/pritishsharma2006/FluxMQ/internal/server"
 )
 
@@ -35,6 +36,21 @@ func main() {
 func run(cfg config.Config) (result error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if cfg.Mode == "raft" {
+		node, err := replication.Open(cfg)
+		if err != nil {
+			return fmt.Errorf("start experimental Raft: %w", err)
+		}
+		log.Printf("experimental Raft node %s started, persistent last index %d, client listener disabled", cfg.BrokerID, node.LastIndex())
+		select {
+		case <-ctx.Done():
+		case <-node.Failed():
+		}
+		closeErr := node.Close()
+		_, failure := node.Status()
+		log.Printf("experimental Raft node %s stopped", cfg.BrokerID)
+		return errors.Join(failure, closeErr)
+	}
 	manager, err := broker.OpenTopicManager(cfg)
 	if err != nil {
 		return fmt.Errorf("open standalone broker: %w", err)

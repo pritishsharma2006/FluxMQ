@@ -13,26 +13,32 @@ import (
 )
 
 type Config struct {
-	BrokerID           string
-	ListenAddr         string
-	DataDir            string
-	SegmentSize        int64
-	MaxMessageSize     int64
-	MaxKeySize         int64
-	MaxRequestSize     int64
-	MaxResponseSize    int64
-	MaxConnections     int
-	MaxTopics          int
-	MaxOffsetEntries   int
-	MaxTotalPartitions int
-	FrameBudget        int64
-	ReadTimeout        time.Duration
-	WriteTimeout       time.Duration
+	Mode, RaftBind, RaftMembers string
+	Bootstrap                   bool
+	BrokerID                    string
+	ListenAddr                  string
+	DataDir                     string
+	SegmentSize                 int64
+	MaxMessageSize              int64
+	MaxKeySize                  int64
+	MaxRequestSize              int64
+	MaxResponseSize             int64
+	MaxConnections              int
+	MaxTopics                   int
+	MaxOffsetEntries            int
+	MaxTotalPartitions          int
+	FrameBudget                 int64
+	ReadTimeout                 time.Duration
+	WriteTimeout                time.Duration
 }
 
 // RegisterFlags binds settings to fs. Call Validate after parsing.
 func RegisterFlags(fs *flag.FlagSet) *Config {
 	c := new(Config)
+	fs.StringVar(&c.Mode, "mode", "standalone", "standalone or experimental raft")
+	fs.StringVar(&c.RaftMembers, "raft-members", "", "three comma-separated id=IP:port voters")
+	fs.StringVar(&c.RaftBind, "raft-bind", "", "Raft address (defaults to local voter address)")
+	fs.BoolVar(&c.Bootstrap, "bootstrap", false, "initialize a fresh cluster on the lowest voter ID")
 	fs.StringVar(&c.BrokerID, "broker-id", "broker-1", "unique broker identifier")
 	fs.StringVar(&c.ListenAddr, "listen", "127.0.0.1:7101", "TCP address (IP or localhost and port)")
 	fs.StringVar(&c.DataDir, "data-dir", "data", "broker data directory")
@@ -69,6 +75,18 @@ func (c Config) Validate() error {
 	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 		return fmt.Errorf("listen port %q must be between 1 and 65535", port)
+	}
+	switch c.Mode {
+	case "standalone":
+		if c.Bootstrap || c.RaftBind != "" || c.RaftMembers != "" {
+			return fmt.Errorf("Raft flags require -mode raft")
+		}
+	case "raft":
+		if _, err := c.Voters(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("invalid mode %q", c.Mode)
 	}
 	if c.MaxConnections <= 0 {
 		return fmt.Errorf("max-connections must be positive")

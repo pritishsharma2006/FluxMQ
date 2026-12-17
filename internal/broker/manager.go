@@ -54,6 +54,12 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Mode != "standalone" {
+		return nil, errors.New("standalone manager disabled in raft mode")
+	}
+	if _, err := config.ClaimDirectory(cfg.DataDir, "standalone"); err != nil {
+		return nil, err
+	}
 	root, err := filepath.Abs(filepath.Join(cfg.DataDir, "topics"))
 	if err != nil {
 		return nil, err

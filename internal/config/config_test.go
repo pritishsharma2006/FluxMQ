@@ -25,6 +25,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{
+		Mode:     "standalone",
 		BrokerID: "broker-1", ListenAddr: "127.0.0.1:7101", DataDir: "data",
 		SegmentSize: 4194304, MaxMessageSize: 1048576, MaxKeySize: 65536,
 		MaxRequestSize: 2097152, MaxResponseSize: 4194304, MaxConnections: 128,
@@ -45,6 +46,7 @@ func TestCustomConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{
+		Mode:     "standalone",
 		BrokerID: "node-2", ListenAddr: "[::1]:7102", DataDir: `C:\FluxMQ Data\node-2`,
 		SegmentSize: 8192, MaxMessageSize: 1024, MaxKeySize: 128,
 		MaxRequestSize: 2048, MaxResponseSize: 4096, MaxConnections: 8,

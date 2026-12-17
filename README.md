@@ -1,9 +1,9 @@
 # FluxMQ
 
-FluxMQ is a standalone Go message broker with persistent partition logs.
-Use the Go SDK or the CP-13 `fluxctl` command to manage topics, produce and
-fetch messages, and save manual consumer offsets. There is no authentication,
-TLS, replication, retention or deduplication.
+FluxMQ defaults to a standalone Go message broker with persistent partition
+logs. Use the Go SDK or `fluxctl` to manage topics, produce and fetch messages,
+and save manual consumer offsets. CP-15 adds an experimental Raft runtime
+for consensus verification only. **Broker data is still standalone.**
 
 ## Build and test
 
@@ -43,6 +43,110 @@ published topics and opens their partitions before listening. On shutdown it
 cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
+
+## Experimental three-node Raft mode (CP-15)
+
+Use `-mode standalone` (the default) for all client examples. With
+`-mode raft`, FluxMQ starts **only** the consensus runtime. It never opens
+the topic manager or binds the client listener, even on the leader. No SDK
+or CLI operation is available in this mode. There is no standalone fallback.
+This experimental cluster has no authentication or TLS. Use trusted,
+isolated loopback endpoints. It is unsuitable for production.
+
+### Start a local cluster
+
+From the repository root run `go build -o fluxmq.exe ./cmd/fluxmq`.
+Use three PowerShell terminals in the same checkout. Run this assignment
+in **each** terminal.
+
+```powershell
+$members = 'n0=127.0.0.1:8101,n1=127.0.0.1:8102,n2=127.0.0.1:8103'
+```
+
+Run one command per terminal. Start the two waiting voters first.
+
+```powershell
+.\fluxmq.exe -mode raft -broker-id n1 -listen 127.0.0.1:7102 -raft-members $members -data-dir data/raft-n1
+.\fluxmq.exe -mode raft -broker-id n2 -listen 127.0.0.1:7103 -raft-members $members -data-dir data/raft-n2
+.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/raft-n0 -bootstrap
+```
+
+The examples assume new, empty directories. The only voter allowed to
+bootstrap is the lexicographically first ID (`n0` here). Pass `-bootstrap`
+only on that voter's first start. Bootstrap writes all three voters in the
+initial configuration. Peers learn it through normal Raft traffic. Starting
+all three with blank stores and no bootstrap cannot elect a leader.
+
+Use Ctrl+C to stop. Restart each voter with its original directory and
+membership. **Omit `-bootstrap` on every restart**, including n0.
+
+```powershell
+.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/raft-n0
+```
+
+Each node uses the same three unique case-sensitive IDs and three distinct
+concrete IP:port endpoints. Voter order in the flag is immaterial. An ID
+starts with an ASCII letter or digit and can then contain ASCII letters,
+digits, underscores and hyphens (64 characters total). The local
+`-broker-id` must occur in the list. Its endpoint doubles as bind and
+advertised address. Optional `-raft-bind` must match it. No DNS, wildcard
+advertisement or address translation is supported. Reserve a separate
+`-listen` address for future client use. Raft uses HashiCorp's TCP network
+transport with a two-second RPC timeout and up to three pooled outbound
+connections per peer. Unreachable voters can cause warning logs and elections.
+
+### Persistence, bootstrap and recovery
+
+Raft v1.8.0 and raft-boltdb/v2 v2.4.1 support the repository's Go 1.25.5
+toolchain. Each root must have one owner. Never use a standalone directory
+as a voter directory, share directories, copy one voter's files to another
+or change membership in place.
+
+```text
+data/raft-n0/
+  fluxmq.mode       mode, local ID and canonical static membership
+  raft/raft.db      synchronized BoltDB log and stable term/vote store
+```
+
+Legacy standalone roots acquire a standalone marker. A new Raft root must
+be empty. Existing markers, database identity, term and vote fields, retained
+log sequence, logical entry checksums and initial configuration are checked
+on reopen. The runtime rejects rebootstrap and incompatible or incomplete
+state. It never automatically clears history or retries a failed bootstrap.
+Preserve the entire directory for investigation if startup fails.
+
+One group elects one cluster-wide leader. Two votes form a majority.
+Leadership alone cannot establish current quorum. The internal verification
+path waits for Raft commitment **and** the FSM result. One unavailable voter
+allows progress. A minority cannot acknowledge new proposals. Raft may
+replace a conflicting uncommitted suffix when connectivity returns.
+
+The verification FSM starts empty on every restart. Raft supplies committed
+commands in order as quorum is re-established. Startup never blindly applies
+the log tail. The verifier decodes CP-14 bytes, records a rolling SHA-256
+digest and command count, and returns the applied index and logical outcome.
+CreateTopic-shaped probes are accepted, while other valid commands exercise
+logical rejection. No topics, messages or offsets are materialized. Malformed
+committed input or invalid application order latches the first error, blocks
+further successful application and signals the executable to shut down.
+
+Verification proposals are internal to Go tests. Limits are 64 KiB per
+entry, 32 outstanding per node and five seconds per caller, shortened by
+the caller's deadline. A timeout, cancellation after submission or leadership
+loss can leave an uncertain result. Never infer rollback or retry blindly.
+Admission stays charged until the Raft future resolves. Shutdown closes
+admission, drains admitted futures, waits for Raft and its transport to stop,
+then closes BoltDB. Blocking disk operations can delay shutdown.
+
+The automatic snapshot threshold is set to the maximum u64. The FSM and
+snapshot store refuse creation and restoration, and prefix removal is
+disabled. **History grows without bound** until complete snapshots are
+available. Monitor disk space and allow time to scan retained history.
+No production replay, snapshot or compaction guarantee is provided.
+
+Run `go test -v -count=1 -timeout=90s -run TestTCPCluster ./internal/replication`
+to exercise real loopback elections, majority commits, leader loss, minority
+rejection, catch-up and restart without a public administration endpoint.
 
 ## Deterministic application (CP-14)
 
@@ -119,11 +223,13 @@ Shutdown drains handlers before taking the manager lock to close partitions.
   Investigate and restart with verified storage. A failed derived index
   alone preserves acknowledged records and sequential fallback.
 
-### Future consensus boundary
+### Future broker integration (CP-16 and CP-17)
 
-There is no distributed read or write guarantee today. A future executor
-can submit encoded commands to one Raft group with three static brokers and
-one cluster-wide leader. Every node must materialize all partitions with
+There is no distributed broker read or write guarantee today. CP-16 must
+connect the command executor to consensus and replace the verifier with
+ordered broker application, preserving deterministic rejections and
+isolating any failed replica. CP-17 must establish safe recovery before
+serving reconstructed state. Every node must materialize all partitions with
 identical validation rules and limits (topic count, partition counts, key
 and value sizes, segment sizing and offset capacity). Apply committed
 entries in order. Acknowledge only after quorum commitment and successful
@@ -133,8 +239,8 @@ leadership validation and a committed read fence applied locally.
 
 Distributed recovery must rebuild clean materialized state from verified
 complete snapshots and subsequent authoritative history. Replaying a log
-over existing standalone files could duplicate appends. CP-14 implements
-neither consensus nor distributed recovery.
+over existing standalone files could duplicate appends. Complete broker
+snapshots remain deferred to CP-18.
 
 ## Command-line client
 
