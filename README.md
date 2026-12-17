@@ -1,8 +1,9 @@
 # FluxMQ
 
 FluxMQ is a standalone Go message broker with persistent partition logs.
-CP-12 adds persistent manual consumer offsets to the Go SDK and binary TCP
-API. There is no authentication, TLS, replication, retention or deduplication.
+Use the Go SDK or the CP-13 `fluxctl` command to manage topics, produce and
+fetch messages, and save manual consumer offsets. There is no authentication,
+TLS, replication, retention or deduplication.
 
 ## Build and test
 
@@ -42,6 +43,106 @@ published topics and opens their partitions before listening. On shutdown it
 cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
+
+## Command-line client
+
+Build from this checkout on Windows (PowerShell) with
+
+```powershell
+go build -o fluxctl.exe ./cmd/fluxctl
+.\fluxctl.exe --help
+```
+
+On Linux use
+
+```sh
+go build -o fluxctl ./cmd/fluxctl
+./fluxctl --help
+```
+
+To install locally on either platform, run `go install ./cmd/fluxctl` from
+the checkout and add `go env GOBIN`'s directory to PATH. If GOBIN is empty,
+use the bin directory under `go env GOPATH`. The examples use the installed
+name. For a local build substitute `.\fluxctl.exe` or `./fluxctl`.
+
+Each invocation makes one SDK call and closes the connection. Use
+`fluxctl COMMAND [flags]`, `fluxctl help COMMAND` or `fluxctl COMMAND --help`.
+Put all flags **after** the command. Each command accepts these options.
+
+| Flag | Default and meaning |
+|---|---|
+| `--addr HOST:PORT` | Explicit flag wins over nonempty `FLUXMQ_ADDR`, then `127.0.0.1:7101` |
+| `--dial-timeout DURATION` | 5s to connect |
+| `--request-timeout DURATION` | 10s for the exchange |
+
+Use positive Go durations such as `500ms` or `3s`. Ctrl+C cancels the operation.
+For the broker example on port 7102, use `fluxctl list-topics --addr 127.0.0.1:7102`.
+
+### Produce, process and resume
+
+Start a broker with `go run ./cmd/fluxmq -data-dir data/cli-demo` in another
+terminal, using a fresh demo directory and the default address. Run these
+commands in order. Here the consumer successfully processes only the first
+record of the initial batch before committing.
+
+```sh
+fluxctl create-topic --topic orders --partitions 2
+fluxctl list-topics
+fluxctl produce --topic orders --value "Order created"
+fluxctl produce --topic orders --partition 0 --key order-123 --value "Order paid"
+fluxctl fetch --topic orders --partition 0 --offset 0 --max-records 10 --max-bytes 4096
+fluxctl commit-offset --consumer payment-service --topic orders --partition 0 --offset 1
+fluxctl get-offset --consumer payment-service --topic orders --partition 0
+```
+
+Stop and restart the broker with the same data directory. Query again and
+pass the returned `NextOffset` explicitly to Fetch. Here it is 1.
+
+```sh
+fluxctl get-offset --consumer payment-service --topic orders --partition 0
+fluxctl fetch --topic orders --partition 0 --offset 1
+```
+
+The example flags are required except for the following options.
+
+- Produce defaults to automatic partition selection. An omitted key routes to
+  partition 0. A supplied key uses the broker's hash, including `--key=`
+  for an empty key. Use `--value=` for a required but empty value. Input
+  comes from command arguments, subject to shell and OS length and encoding
+  limits. The SDK permits 64 KiB keys and 1 MiB values.
+- Fetch defaults to `--max-records 10` (1–1024) and `--max-bytes 4194304`
+  (positive u32, capped at 4 MiB by the SDK). The byte limit covers the whole
+  binary response frame. JSON output may be larger.
+
+Use unsigned decimal numbers. Topic creation takes 1–64 partitions. IDs
+are zero-based and offsets are u64. Fetch never polls or commits automatically.
+
+### Output and failures
+
+Each successful command writes one JSON line to stdout. List returns a
+name-sorted array (`[]` when empty). Produce returns `Partition` and `Offset`.
+Fetch returns `Records` and `NextOffset`. Each record has an `Offset`,
+`TimestampMS` in Unix milliseconds, and base64 `Key` and `Value` strings.
+An absent key is JSON `null`. Empty byte strings encode as `""`. This keeps
+arbitrary binary data and terminal control sequences out of the display.
+An empty fetch succeeds with an empty array. Commit returns `NextOffset`.
+Get returns `{"Found":false,"NextOffset":0}` for missing state and
+`{"Found":true,"NextOffset":0}` for an explicit zero.
+
+Diagnostics go to stderr and include the broker status when available.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Success or requested help |
+| 1 | Broker, connection, output or cleanup failure |
+| 2 | Invalid command, arguments or client configuration |
+| 3 | Uncertain mutation outcome |
+
+**Exit 3 means CreateTopic, Produce or CommitOffset may have succeeded.**
+Check the relevant topic, messages or committed position before retrying.
+Blind retries can duplicate records or overwrite progress. Output failures
+after acknowledgement leave the broker mutation in effect. The CLI never
+automatically retries, reconnects or batches requests.
 
 ## Manual consumption
 

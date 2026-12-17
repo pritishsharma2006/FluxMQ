@@ -1,6 +1,8 @@
 # Local executables and broker data
 /fluxmq
 /fluxmq.exe
+/fluxctl
+/fluxctl.exe
 /data/
 
 # Go test binaries and coverage
