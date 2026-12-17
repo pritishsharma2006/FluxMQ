@@ -32,6 +32,7 @@ type managedTopic struct {
 type TopicManager struct {
 	mu                            sync.RWMutex
 	root                          string
+	offsets                       *offsetStore
 	codec                         storage.Codec
 	segmentSize                   int64
 	topics                        map[string]managedTopic
@@ -104,6 +105,10 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 		if err := m.load(t); err != nil {
 			return nil, errors.Join(err, m.Close())
 		}
+	}
+	m.offsets, err = openOffsets(filepath.Dir(root), cfg.MaxOffsetEntries, m)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("open consumer offsets: %w", err), m.Close())
 	}
 	return m, nil
 }
@@ -230,6 +235,10 @@ func (m *TopicManager) List() ([]Topic, error) {
 func (m *TopicManager) Partition(name string, id int) (*storage.Partition, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.partition(name, id)
+}
+
+func (m *TopicManager) partition(name string, id int) (*storage.Partition, error) {
 	t, err := m.lookup(name)
 	if err != nil {
 		return nil, err
@@ -254,5 +263,6 @@ func (m *TopicManager) Close() error {
 		}
 	}
 	m.topics = nil
+	m.offsets = nil
 	return result
 }

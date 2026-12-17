@@ -17,7 +17,7 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/server"
 )
 
-func startBroker(t *testing.T, dir string) (*client.Client, func()) {
+func startBroker(t *testing.T, dir string) (*client.Client, func(), client.Config) {
 	t.Helper()
 	cfg := config.RegisterFlags(flag.NewFlagSet("integration", flag.ContinueOnError))
 	cfg.DataDir = dir
@@ -69,13 +69,13 @@ func startBroker(t *testing.T, dir string) (*client.Client, func()) {
 			t.Error(err)
 		}
 	})
-	return c, stop
+	return c, stop, options
 }
 
 func TestSDKRestart(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	c, stop := startBroker(t, dir)
+	c, stop, _ := startBroker(t, dir)
 	status := func(err error, want client.Status) {
 		t.Helper()
 		var be *client.BrokerError
@@ -154,7 +154,7 @@ func TestSDKRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop()
-	c, _ = startBroker(t, dir)
+	c, _, _ = startBroker(t, dir)
 	after := fetch(0, 0, 10, 256)
 	if !reflect.DeepEqual(all, after) || !bytes.Equal(all.Records[3].Value, []byte{0, 255, 1}) {
 		t.Fatal(all, after)
@@ -167,4 +167,86 @@ func TestSDKRestart(t *testing.T) {
 	if got := fetch(0, 4, 1, 256); got.NextOffset != 5 || string(got.Records[0].Value) != "again" {
 		t.Fatal(got)
 	}
+}
+
+func TestOffsetTCPRestart(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	c, stop, cfg := startBroker(t, dir)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(c.CreateTopic(ctx, "orders", 2))
+	read := func(id string, want uint64, present bool) uint64 {
+		t.Helper()
+		n, found, err := c.GetCommittedOffset(ctx, id, "orders", 0)
+		if err != nil || n != want || found != present {
+			t.Fatal(id, n, found, err)
+		}
+		return n
+	}
+	put := func(i uint64) {
+		t.Helper()
+		ack, err := c.Produce(ctx, "orders", 0, nil, []byte{byte(i)})
+		if err != nil || ack.Offset != i {
+			t.Fatal(ack, err)
+		}
+	}
+	fetch := func(start, end uint64) client.FetchResult {
+		t.Helper()
+		b, err := c.Fetch(ctx, client.FetchRequest{Topic: "orders", Offset: start, MaxBytes: 256, MaxRecords: 5})
+		if err != nil || b.NextOffset != end || uint64(len(b.Records)) != end-start {
+			t.Fatal(b, err)
+		}
+		for i, r := range b.Records {
+			if r.Offset != start+uint64(i) || !bytes.Equal(r.Value, []byte{byte(r.Offset)}) {
+				t.Fatal(r)
+			}
+		}
+		return b
+	}
+	for i := range uint64(3) {
+		put(i)
+	}
+	read("pay", 0, false)
+	b := fetch(0, 3)
+	read("pay", 0, false)
+	must(c.CommitOffset(ctx, "pay", "orders", 0, b.Records[0].Offset+1))
+	must(c.CommitOffset(ctx, "audit", "orders", 0, 0))
+	must(c.Close())
+	var err error
+	c, err = client.Dial(ctx, cfg)
+	must(err)
+	defer c.Close()
+	fetch(read("pay", 1, true), 3)
+	read("pay", 1, true)
+	read("audit", 0, true)
+	for _, tc := range []struct {
+		topic  string
+		id     uint16
+		next   uint64
+		status client.Status
+	}{
+		{"missing", 0, 0, client.StatusTopicNotFound}, {"orders", 2, 0, client.StatusInvalidPartition}, {"orders", 0, math.MaxUint64, client.StatusOffsetOutOfRange},
+	} {
+		err := c.CommitOffset(ctx, "pay", tc.topic, tc.id, tc.next)
+		var be *client.BrokerError
+		if !errors.As(err, &be) || be.Status != tc.status || errors.Is(err, client.ErrUncertain) {
+			t.Fatal(err)
+		}
+	}
+	must(c.Close())
+	stop()
+	c, _, _ = startBroker(t, dir)
+	read("audit", 0, true)
+	fetch(0, 3)
+	put(3)
+	b = fetch(read("pay", 1, true), 4)
+	must(c.CommitOffset(ctx, "pay", "orders", 0, b.NextOffset))
+	read("pay", 4, true)
+	must(c.CommitOffset(ctx, "pay", "orders", 0, 0))
+	read("pay", 0, true)
 }

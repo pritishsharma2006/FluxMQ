@@ -151,7 +151,7 @@ func (c *Client) exchange(ctx context.Context, op protocol.Operation, limit int6
 		return err
 	}
 	c.id = req.CorrelationID
-	mutation := op == protocol.OpProduce || op == protocol.OpCreateTopic
+	mutation := op == protocol.OpProduce || op == protocol.OpCreateTopic || op == protocol.OpCommitOffset
 	sent := false
 	for _, part := range [][]byte{header[:], payload} {
 		if len(part) == 0 {

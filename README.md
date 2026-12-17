@@ -1,9 +1,8 @@
 # FluxMQ
 
 FluxMQ is a standalone Go message broker with persistent partition logs.
-CP-11 adds a public Go SDK for Create Topic, List Topics, single-record Produce and immediate
-Fetch over binary TCP. It has no authentication, TLS, replication, consumer
-offset tracking, retention or deduplication.
+CP-12 adds persistent manual consumer offsets to the Go SDK and binary TCP
+API. There is no authentication, TLS, replication, retention or deduplication.
 
 ## Build and test
 
@@ -44,6 +43,63 @@ cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
 
+## Manual consumption
+
+Each case-sensitive consumer identity has a separate **next offset to fetch**
+per topic and partition. Use 1–64 ASCII bytes matching
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Identities are labels shared across
+connections. Anyone with broker access can update one. There is no membership,
+partition assignment or exclusive ownership. Coordinate writers yourself.
+The last successful commit wins, including backward commits for replay.
+Both topic and partition must exist. Commit any position from zero through
+the current log end inclusive. Produce and Fetch never change this state.
+
+1. Call GetCommittedOffset. If missing, explicitly choose a start (usually zero).
+2. Fetch from that position and process records in order.
+3. Commit the next offset after the successfully processed contiguous prefix.
+   Use the batch's NextOffset only when the whole batch succeeded.
+
+For at-least-once processing, complete each side effect before committing.
+A crash in between can repeat work, so make side effects idempotent.
+Committing first can skip unprocessed records. There is no transaction
+between your application and the broker. After an uncertain commit,
+reconnect and check the stored position before deciding how to resume.
+
+### Offset storage and recovery
+
+The broker owns its data directory exclusively. It stores a single snapshot
+in `offsets/offsets.bin`. No identity appears in a path. The
+`-max-offset-entries` limit defaults to 4,096 distinct tuples (1–65,535).
+Existing tuples remain writable at capacity. Each commit sorts and rewrites
+the bounded map, so frequent commits can be expensive.
+
+The big-endian file contains ASCII `FMOF`, u16 version 1, u16 count, then
+that many u16 byte lengths each followed by a v1 CommitOffset payload
+(14–140 bytes excluding its length). Entries are strictly ordered by consumer
+bytes, topic bytes and numeric partition. A final u32 CRC32C (Castagnoli)
+covers every preceding byte. The bound is 12 + 142 × configured entries.
+The same tuple and next offset can form a deterministic replicated command,
+and a complete future broker snapshot must include this map.
+
+The manager holds a read lock, releases the partition lock after checking
+the growing log end, then serializes offset reads and commits under one
+mutex. A commit exclusively creates a sibling `offsets.bin.tmp`, writes,
+syncs and closes it before renaming over the live file. Successful replacement
+is the commit point. The broker publishes the map under lock before replying.
+A persistence error blocks further offset reads and writes until restart.
+Other APIs remain available. Shutdown drains handlers before manager close.
+
+Startup opens the logs and validates the complete snapshot, including
+references, log ends and capacity, before serving. Only then can it discard
+an interrupted temporary file. It refuses corrupt state or a missing file
+inside an established directory. An absent directory initializes an empty
+store through a staging directory for upgrades. Unpublished `.offsets-*`
+directories are ignored. Back up the whole data directory together. Deleting
+the entire offsets directory is indistinguishable from first use.
+Recovery depends on filesystem replacement semantics. Windows can reject a
+rename with open handles, and rename atomicity is platform dependent.
+Directory entries are not synced. Power-loss durability is not guaranteed.
+
 ## Go SDK
 
 Use Go 1.25.5 or later. Until the SDK is published, use a local checkout
@@ -59,7 +115,8 @@ go mod edit "-replace=github.com/pritishsharma2006/FluxMQ=/absolute/path/to/Flux
 
 Save this as `main.go`, then run `go mod tidy` and `go run .`. Set
 `FLUXMQ_ADDR` if the broker uses a different address. Each run appends a
-new message. The example accepts an existing orders topic.
+new message and processes one pending message. Run twice on a fresh broker,
+restarting with the same data directory between runs to see the resume point.
 
 ```go
 package main
@@ -114,8 +171,17 @@ func run() error {
     if err != nil {
         return err
     }
+    const consumer = "payment-service"
+    start, found, err := c.GetCommittedOffset(ctx, consumer, "orders", ack.Partition)
+    if err != nil {
+        return err
+    }
+    if !found {
+        start = 0
+    }
+    fmt.Println("resume", start, "found", found)
     batch, err := c.Fetch(ctx, client.FetchRequest{
-        Topic: "orders", Partition: ack.Partition, Offset: ack.Offset,
+        Topic: "orders", Partition: ack.Partition, Offset: start,
         MaxRecords: 1, MaxBytes: 4096,
     })
     if err != nil {
@@ -124,9 +190,12 @@ func run() error {
     if len(batch.Records) != 1 {
         return errors.New("expected one record")
     }
-    fmt.Printf("partition %d offset %d value %s next %d\n",
-        ack.Partition, ack.Offset, batch.Records[0].Value, batch.NextOffset)
-    return nil
+    record := batch.Records[0]
+    if _, err := fmt.Printf("partition %d offset %d value %s next %d\n",
+        ack.Partition, record.Offset, record.Value, batch.NextOffset); err != nil {
+        return err
+    }
+    return c.CommitOffset(ctx, consumer, "orders", ack.Partition, batch.NextOffset)
 }
 ```
 
@@ -138,6 +207,8 @@ func Dial(ctx context.Context, cfg Config) (*Client, error)
 func (c *Client) Close() error
 func (c *Client) CreateTopic(ctx context.Context, name string, partitions uint16) error
 func (c *Client) ListTopics(ctx context.Context) ([]Topic, error)
+func (c *Client) CommitOffset(ctx context.Context, consumer, topic string, partition uint16, nextOffset uint64) error
+func (c *Client) GetCommittedOffset(ctx context.Context, consumer, topic string, partition uint16) (offset uint64, found bool, err error)
 func (c *Client) Produce(ctx context.Context, topic string, partition uint16, key, value []byte) (ProduceResult, error)
 func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
 ```
@@ -170,7 +241,7 @@ func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
   Use `errors.As` with `*client.BrokerError` for a validated status (codes below).
   Such replies keep the connection usable. A rejected duplicate has status
   `client.StatusTopicExists`.
-- **Check `client.ErrUncertain` first for Produce and CreateTopic.** Before any
+- **Check `client.ErrUncertain` first for Produce, CreateTopic and CommitOffset.** Before any
   bytes are written these operations can fail without changing broker state.
   Once any bytes are sent, a missing or invalid reply leaves the outcome
   uncertain. Storage or internal failure replies also carry this marker
@@ -206,6 +277,16 @@ to 64 KiB and 1 MiB respectively.
 | 2 Fetch | Name at 0, u16 partition at T, u64 start offset at T + 2, u16 record limit at T + 10, u32 byte limit at T + 12 | u64 next offset at 0, u16 count at 8, consecutive records at 10 |
 | 3 Create Topic | Name at 0, u16 partition count at T | Empty |
 | 4 List Topics | Empty | u16 count at 0 followed at 2 by sorted Create Topic payloads, with zero count for an empty catalog |
+| 5 CommitOffset | Consumer, name, u16 partition, u64 next offset | Empty |
+| 6 GetCommittedOffset | Consumer, name, u16 partition | u8 found at 0, u64 next offset at 1 |
+
+Consumer is a u8 byte length followed by 1–64 identity bytes. Name uses
+the existing topic encoding. Maximum payloads are 140 and 132 bytes,
+respectively. Missing is exactly (0, 0), committed zero is (1, 0), and
+only 1 permits a nonzero offset. Malformed requests return 1, missing topics
+2, invalid partitions 3, out-of-range commits 7, capacity exhaustion 9
+and storage failures 10. The transport reserves the empty commit reply
+header before dispatch.
 
 Each Fetch record has a u64 offset at 0, signed i64 Unix milliseconds at 8
 and a pair at 16. Each occupies 24 + K + V bytes. Record limits are 1–1024.
@@ -214,7 +295,7 @@ is capped at the configured response limit. An empty result requires 28
 bytes. Only complete records are returned. If metadata or the first record
 cannot fit, increase the limit (status 8). Next offset equals start plus
 count. Starting at the end returns zero records. Starting beyond it returns
-status 7. There is no long polling or persistent consumer state.
+status 7. There is no long polling.
 
 Partition IDs start at zero. Only Produce accepts 65535 for automatic routing.
 An absent key selects partition zero. Present keys, including empty ones,

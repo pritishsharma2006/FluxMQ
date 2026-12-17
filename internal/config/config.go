@@ -23,6 +23,7 @@ type Config struct {
 	MaxResponseSize    int64
 	MaxConnections     int
 	MaxTopics          int
+	MaxOffsetEntries   int
 	MaxTotalPartitions int
 	FrameBudget        int64
 	ReadTimeout        time.Duration
@@ -41,6 +42,7 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 	fs.Int64Var(&c.MaxRequestSize, "max-request-size", 2<<20, "maximum request frame in bytes")
 	fs.Int64Var(&c.MaxResponseSize, "max-response-size", 4<<20, "maximum response frame in bytes")
 	fs.IntVar(&c.MaxConnections, "max-connections", 128, "maximum concurrent TCP connections")
+	fs.IntVar(&c.MaxOffsetEntries, "max-offset-entries", 4096, "maximum committed consumer offsets")
 	fs.IntVar(&c.MaxTopics, "max-topics", 128, "maximum published topics")
 	fs.IntVar(&c.MaxTotalPartitions, "max-total-partitions", 256, "maximum published partitions across all topics")
 	fs.Int64Var(&c.FrameBudget, "frame-budget", 64<<20, "aggregate frame buffer budget in bytes")
@@ -70,6 +72,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxConnections <= 0 {
 		return fmt.Errorf("max-connections must be positive")
+	}
+	if c.MaxOffsetEntries < 1 || c.MaxOffsetEntries > math.MaxUint16 {
+		return fmt.Errorf("max-offset-entries must be between 1 and 65535")
 	}
 	if c.MaxTopics < 1 || c.MaxTopics > math.MaxUint16 {
 		return fmt.Errorf("max-topics must be between 1 and 65535")

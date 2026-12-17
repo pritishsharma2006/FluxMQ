@@ -32,10 +32,12 @@ const (
 type Operation uint16
 
 const (
-	OpProduce     Operation = 1
-	OpFetch       Operation = 2
-	OpCreateTopic Operation = 3
-	OpListTopics  Operation = 4
+	OpProduce            Operation = 1
+	OpFetch              Operation = 2
+	OpCreateTopic        Operation = 3
+	OpListTopics         Operation = 4
+	OpCommitOffset       Operation = 5
+	OpGetCommittedOffset Operation = 6
 )
 
 type Status uint16
@@ -103,7 +105,7 @@ func validate(version uint16, op Operation, status Status) error {
 	if version != Version {
 		return fmt.Errorf("%w: %d", ErrUnsupportedVersion, version)
 	}
-	if op < OpProduce || op > OpListTopics {
+	if op < OpProduce || op > OpGetCommittedOffset {
 		return fmt.Errorf("%w: %d", ErrInvalidOperation, op)
 	}
 	if status > StatusStorageFailure {

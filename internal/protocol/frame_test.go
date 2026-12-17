@@ -80,7 +80,7 @@ func TestGoldenAndOwnership(t *testing.T) {
 }
 
 func TestEmptyAndCodes(t *testing.T) {
-	for _, op := range []Operation{OpProduce, OpFetch, OpCreateTopic, OpListTopics} {
+	for _, op := range []Operation{OpProduce, OpFetch, OpCreateTopic, OpListTopics, OpCommitOffset, OpGetCommittedOffset} {
 		for _, payload := range [][]byte{nil, {}, {0, 1, 255}} {
 			req := Request{Version, op, 0, payload}
 			b, err := testCodec.EncodeRequest(req)

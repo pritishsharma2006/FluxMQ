@@ -41,6 +41,30 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 		return protocol.StatusInternalError, err
 	}
 	switch r.Operation {
+	case protocol.OpCommitOffset:
+		k, next, err := protocol.DecodeCommitOffset(r.Payload)
+		if err != nil {
+			return protocol.StatusInvalidRequest, nil
+		}
+		// The transport has reserved the entire empty acknowledgement.
+		return statusFor(m.commitOffset(ctx, k, next)), nil
+	case protocol.OpGetCommittedOffset:
+		k, err := protocol.DecodeGetCommittedOffset(r.Payload)
+		if err != nil {
+			return protocol.StatusInvalidRequest, nil
+		}
+		next, found, err := m.getCommittedOffset(k)
+		if err != nil {
+			return statusFor(err), nil
+		}
+		if m.maxResponse < protocol.ResponseHeaderSize+protocol.OffsetResultSize {
+			return protocol.StatusResourceLimit, nil
+		}
+		b, err := allocate(protocol.OffsetResultSize)
+		if err != nil {
+			return protocol.StatusResourceLimit, err
+		}
+		return protocol.StatusOK, protocol.PutOffsetResult(b, next, found)
 	case protocol.OpCreateTopic:
 		t, err := protocol.DecodeCreate(r.Payload)
 		if err != nil {
