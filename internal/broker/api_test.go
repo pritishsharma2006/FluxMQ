@@ -30,6 +30,11 @@ func startAPI(t *testing.T, c config.Config) *apiTest {
 	t.Helper()
 	m, err := OpenTopicManager(c)
 	must(t, err)
+	return serveAPI(t, c, m)
+}
+
+func serveAPI(t *testing.T, c config.Config, m *TopicManager) *apiTest {
+	t.Helper()
 	s, err := server.New(c, m.Handle)
 	must(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -180,7 +185,7 @@ func TestOperationErrors(t *testing.T) {
 	for range 2 {
 		a.call(t, c, p.OpProduce, produceBody(0, nil, nil), p.StatusStorageFailure)
 	}
-	a.call(t, c, p.OpListTopics, nil, 0)
+	a.call(t, c, p.OpListTopics, nil, p.StatusStorageFailure)
 }
 
 func TestListAndFetchCapacity(t *testing.T) {

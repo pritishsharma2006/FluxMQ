@@ -44,6 +44,98 @@ cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
 
+## Deterministic application (CP-14)
+
+CreateTopic, Produce and CommitOffset enter one local executor through
+`Executor.Execute(ctx, cmd)`. The standalone path passes typed values
+directly, avoiding another payload copy. The handler validates framing and
+reserves any success payload before submission. It samples the Produce
+timestamp once in Unix milliseconds. Application never consults a clock.
+
+The topic manager is the state machine. Its ordered `Apply(cmd)` entry and
+the local executor share the same locked transition. It validates commands
+against the configured key and value limits, checks catalog and offset limits,
+resolves routing, and persists successful changes before returning. Produce
+has no caller-supplied log offset. The selected partition assigns its next
+offset during append. Automatic routing sends an absent key to partition
+zero and uses FNV-1a 64 modulo partition count for every present key.
+Empty and absent keys remain distinct. Staging names and index files are
+local storage details and never enter a logical result.
+
+### Internal command bytes
+
+One entry spans exactly one supplied byte slice. All integers are big-endian.
+The first four bytes are u16 version 1 at byte 0 and u16 command type at
+byte 2. The following table lists fields starting at byte 4, with no padding,
+trailing bytes, outer length, correlation ID or TCP header. These identifiers
+are independent of TCP operation codes.
+
+| Type | Fields in order | Total bytes |
+|---|---|---|
+| 1 CreateTopic | topic, u16 partition count (1–64) | 7 + T |
+| 2 Produce | signed i64 Unix milliseconds, topic, u16 partition, u32 key length, u32 value length, key bytes, value bytes | 23 + T + K + V |
+| 3 CommitOffset | consumer, topic, u16 partition, u64 next offset | 16 + C + T |
+
+Topic and consumer each start with a u8 byte length then T or C ASCII
+bytes (1–64, using the same validation as the standalone API). IDs are
+0–63. Only Produce permits 65535 for automatic routing. The timestamp
+uses two's complement. Key length 0xffffffff means absent with K = 0.
+Otherwise K is the literal key length. V is the literal value length.
+Empty and nil values both encode as zero bytes.
+
+The v1 codec shares the existing payload field encoders. Golden tests pin
+their layouts. Produce is bounded by 87 + configured maximum key and value
+bytes, also subject to the shared encoder's limit of 27 + T + K + V fitting
+both u32 and a Go int. CreateTopic and CommitOffset are bounded by 71 and
+144 bytes. Encode owns its output. Decode borrows only capacity-limited
+key and value slices. Keep input bytes immutable through application.
+Copy before retaining commands beyond the input's lifetime.
+
+### Ordering, cancellation and failures
+
+The local admission gate allows one submitter at a time without a background
+queue. Lock order is admission gate, manager write lock, partition, segment.
+Offset replacement runs under the same manager write lock after releasing
+the partition lock. ListTopics, GetCommittedOffset and Fetch take the manager
+read lock while copying state or reading records. Encoding and network writes
+use independent results after unlocking. Concurrent reads can proceed together.
+Slow disk work on any mutation delays other mutations and authoritative reads.
+Shutdown drains handlers before taking the manager lock to close partitions.
+
+- Cancellation before admission or while waiting prevents application. A
+  waiter can leave the gate on cancellation. Once admitted it checks again
+  after obtaining the manager lock, which may require waiting for a read.
+- After that check the transition runs to completion, even during cancellation.
+  If the connection disappears before acknowledgement, the mutation may
+  already be durable. Check state before retrying. There is no deduplication.
+- A logical rejection appears in `Result.Rejection` with a nil execution
+  error. Invalid requests, duplicates, missing topics, out-of-range offsets
+  and exhausted capacity leave the machine usable. A successful Produce
+  returns the assigned partition and offset.
+- An authoritative failure latches `ErrStopped` and the first local cause.
+  An uncertain publication, failed append or sync, offset persistence error
+  or detected log corruption blocks further application and all authoritative
+  reads. The standalone process can still answer with storage status 10.
+  Investigate and restart with verified storage. A failed derived index
+  alone preserves acknowledged records and sequential fallback.
+
+### Future consensus boundary
+
+There is no distributed read or write guarantee today. A future executor
+can submit encoded commands to one Raft group with three static brokers and
+one cluster-wide leader. Every node must materialize all partitions with
+identical validation rules and limits (topic count, partition counts, key
+and value sizes, segment sizing and offset capacity). Apply committed
+entries in order. Acknowledge only after quorum commitment and successful
+application. Isolate or terminate a replica on decode or authoritative
+application failure. Never skip a committed entry. Leader reads will need
+leadership validation and a committed read fence applied locally.
+
+Distributed recovery must rebuild clean materialized state from verified
+complete snapshots and subsequent authoritative history. Replaying a log
+over existing standalone files could duplicate appends. CP-14 implements
+neither consensus nor distributed recovery.
+
 ## Command-line client
 
 Build from this checkout on Windows (PowerShell) with
@@ -182,13 +274,12 @@ covers every preceding byte. The bound is 12 + 142 × configured entries.
 The same tuple and next offset can form a deterministic replicated command,
 and a complete future broker snapshot must include this map.
 
-The manager holds a read lock, releases the partition lock after checking
-the growing log end, then serializes offset reads and commits under one
-mutex. A commit exclusively creates a sibling `offsets.bin.tmp`, writes,
+The manager checks the partition end under the application write lock.
+A commit exclusively creates a sibling `offsets.bin.tmp`, writes,
 syncs and closes it before renaming over the live file. Successful replacement
 is the commit point. The broker publishes the map under lock before replying.
-A persistence error blocks further offset reads and writes until restart.
-Other APIs remain available. Shutdown drains handlers before manager close.
+A persistence error stops authoritative reads and writes across the broker
+until recovery. Shutdown drains handlers before manager close.
 
 Startup opens the logs and validates the complete snapshot, including
 references, log ends and capacity, before serving. Only then can it discard
@@ -409,8 +500,8 @@ not guarantee survival of every filesystem or hardware failure.
 Status codes are 0 success, 1 invalid request, 2 missing topic, 3 invalid
 partition, 4 duplicate topic, 5 internal error, 6 unsupported operation,
 7 offset beyond end, 8 fetch too small, 9 resource limit and 10 storage
-failure. Error replies are empty and the connection can be reused. A failed
-partition can remain unavailable until reopen. Invalid framing (including
+failure. Error replies are empty and the connection can be reused. An
+authoritative failure stops the whole state machine. Invalid framing (including
 unknown operation codes), frame reservation failure, timeout, transport
 failure or shutdown closes the connection. Never assume a mutation failed
 solely because the connection closed.

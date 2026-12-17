@@ -12,8 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 
+	"github.com/pritishsharma2006/FluxMQ/internal/command"
 	"github.com/pritishsharma2006/FluxMQ/internal/protocol"
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
@@ -27,11 +27,9 @@ var errSnapshot = errors.New("invalid consumer offset snapshot")
 type offsetMap map[protocol.OffsetKey]uint64
 
 type offsetStore struct {
-	mu      sync.Mutex
 	path    string
 	limit   int
 	entries offsetMap
-	failed  error
 	persist func(string, []byte) error
 }
 
@@ -198,8 +196,7 @@ func publishSnapshot(f snapshotFile, tmp, path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// Called during startup or under the manager read lock. Log ends only grow.
-// Release partition locks before taking the offset lock.
+// Called during startup or under the manager write lock.
 func (m *TopicManager) validateOffset(k protocol.OffsetKey, next uint64) error {
 	p, err := m.partition(k.Topic, int(k.Partition))
 	if err != nil {
@@ -216,23 +213,11 @@ func (m *TopicManager) validateOffset(k protocol.OffsetKey, next uint64) error {
 }
 
 func (m *TopicManager) commitOffset(ctx context.Context, k protocol.OffsetKey, next uint64) error {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.validateOffset(k, next); err != nil {
-		return err
-	}
-	s := m.offsets
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.failed != nil {
-		return s.failed
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, ok := s.entries[k]; !ok && len(s.entries) >= s.limit {
-		return ErrResourceLimit
-	}
+	_, err := m.submit(ctx, command.CommitOffset{Consumer: k.Consumer, Topic: k.Topic, Partition: k.Partition, NextOffset: next})
+	return err
+}
+
+func (s *offsetStore) commit(k protocol.OffsetKey, next uint64) error {
 	candidate := maps.Clone(s.entries)
 	candidate[k] = next
 	data, err := encodeSnapshot(candidate)
@@ -240,8 +225,7 @@ func (m *TopicManager) commitOffset(ctx context.Context, k protocol.OffsetKey, n
 		return err
 	}
 	if err := s.persist(s.path, data); err != nil {
-		s.failed = fmt.Errorf("offset persistence uncertain, reopen broker: %w", err)
-		return s.failed
+		return fmt.Errorf("offset persistence uncertain, reopen broker: %w", err)
 	}
 	s.entries = candidate
 	return nil
@@ -253,12 +237,6 @@ func (m *TopicManager) getCommittedOffset(k protocol.OffsetKey) (uint64, bool, e
 	if _, err := m.partition(k.Topic, int(k.Partition)); err != nil {
 		return 0, false, err
 	}
-	s := m.offsets
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.failed != nil {
-		return 0, false, s.failed
-	}
-	next, found := s.entries[k]
+	next, found := m.offsets.entries[k]
 	return next, found, nil
 }

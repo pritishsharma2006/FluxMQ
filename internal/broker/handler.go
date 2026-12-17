@@ -3,10 +3,10 @@ package broker
 import (
 	"context"
 	"errors"
-	"hash/fnv"
 	"math"
 	"time"
 
+	"github.com/pritishsharma2006/FluxMQ/internal/command"
 	"github.com/pritishsharma2006/FluxMQ/internal/protocol"
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
@@ -15,6 +15,10 @@ func statusFor(err error) protocol.Status {
 	switch {
 	case err == nil:
 		return protocol.StatusOK
+	case errors.Is(err, ErrStopped):
+		return protocol.StatusStorageFailure
+	case errors.Is(err, command.ErrInvalid), errors.Is(err, command.ErrType):
+		return protocol.StatusInvalidRequest
 	case errors.Is(err, protocol.ErrPayload), errors.Is(err, ErrInvalidName), errors.Is(err, ErrInvalidCount):
 		return protocol.StatusInvalidRequest
 	case errors.Is(err, ErrTopicNotFound):
@@ -39,6 +43,9 @@ func statusFor(err error) protocol.Status {
 func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate func(int) ([]byte, error)) (protocol.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.StatusInternalError, err
+	}
+	if m.failed.Load() != nil {
+		return protocol.StatusStorageFailure, nil
 	}
 	switch r.Operation {
 	case protocol.OpCommitOffset:
@@ -70,7 +77,8 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 		if err != nil {
 			return protocol.StatusInvalidRequest, nil
 		}
-		return statusFor(m.Create(t.Name, int(t.Partitions))), nil
+		_, err = m.submit(ctx, command.CreateTopic(t))
+		return statusFor(err), nil
 	case protocol.OpListTopics:
 		if protocol.DecodeEmpty(r.Payload) != nil {
 			return protocol.StatusInvalidRequest, nil
@@ -112,23 +120,6 @@ func (m *TopicManager) produce(ctx context.Context, b []byte, allocate func(int)
 	if int64(len(p.Key)) > int64(m.codec.MaxKeySize) || int64(len(p.Value)) > int64(m.codec.MaxValueSize) || m.maxResponse < protocol.ResponseHeaderSize+protocol.ProduceResultSize {
 		return protocol.StatusResourceLimit, nil
 	}
-	id := p.Partition
-	if id == protocol.AutoPartition {
-		t, err := m.Lookup(p.Topic)
-		if err != nil {
-			return statusFor(err), nil
-		}
-		id = 0
-		if p.Key != nil {
-			h := fnv.New64a()
-			h.Write(p.Key)
-			id = uint16(h.Sum64() % uint64(t.PartitionCount))
-		}
-	}
-	part, err := m.Partition(p.Topic, int(id))
-	if err != nil {
-		return statusFor(err), nil
-	}
 	// No known response allocation failure can occur after the durable append.
 	out, err := allocate(protocol.ProduceResultSize)
 	if err != nil {
@@ -137,21 +128,17 @@ func (m *TopicManager) produce(ctx context.Context, b []byte, allocate func(int)
 	if err := ctx.Err(); err != nil {
 		return protocol.StatusInternalError, err
 	}
-	off, err := part.Append(storage.Record{TimestampMS: time.Now().UnixMilli(), Key: p.Key, Value: p.Value})
+	result, err := m.submit(ctx, command.Produce{Topic: p.Topic, Partition: p.Partition, TimestampMS: time.Now().UnixMilli(), Key: p.Key, Value: p.Value})
 	if err != nil {
 		return statusFor(err), nil
 	}
-	return protocol.StatusOK, protocol.PutProduceResult(out, id, off)
+	return protocol.StatusOK, protocol.PutProduceResult(out, result.Partition, result.Offset)
 }
 
 func (m *TopicManager) fetch(ctx context.Context, b []byte, allocate func(int) ([]byte, error)) (protocol.Status, error) {
 	f, err := protocol.DecodeFetch(b)
 	if err != nil {
 		return protocol.StatusInvalidRequest, nil
-	}
-	part, err := m.Partition(f.Topic, int(f.Partition))
-	if err != nil {
-		return statusFor(err), nil
 	}
 	room := min(int64(f.MaxBytes), m.maxResponse, int64(math.MaxInt)) - protocol.ResponseHeaderSize - protocol.FetchHeaderSize
 	if room < 0 {
@@ -168,7 +155,7 @@ func (m *TopicManager) fetch(ctx context.Context, b []byte, allocate func(int) (
 	// A disk record has ten more fixed bytes than a wire record. Allow that
 	// difference per requested record, then trim to the exact wire boundary.
 	diskBudget := room + int64(f.MaxRecords)*(storage.RecordOverhead-protocol.FetchRecordSize)
-	records, err := part.Fetch(f.Offset, int(f.MaxRecords), int(min(diskBudget, int64(math.MaxInt))))
+	records, err := m.fetchRecords(f, int(min(diskBudget, int64(math.MaxInt))))
 	if err != nil {
 		return statusFor(err), nil
 	}
@@ -198,4 +185,19 @@ func (m *TopicManager) fetch(ctx context.Context, b []byte, allocate func(int) (
 		return protocol.StatusResourceLimit, err
 	}
 	return protocol.StatusOK, protocol.PutFetch(out, next, messages)
+}
+
+// Fetch returns owned records, so response allocation needs no manager lock.
+func (m *TopicManager) fetchRecords(f protocol.Fetch, budget int) ([]storage.Record, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	part, err := m.partition(f.Topic, int(f.Partition))
+	if err != nil {
+		return nil, err
+	}
+	records, err := part.Fetch(f.Offset, int(f.MaxRecords), budget)
+	if err != nil && err != storage.ErrOffsetOutOfRange && err != storage.ErrFetchTooSmall {
+		return nil, m.stop(err)
+	}
+	return records, err
 }

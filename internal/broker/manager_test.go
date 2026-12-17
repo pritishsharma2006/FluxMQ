@@ -42,6 +42,13 @@ func must(t *testing.T, err error) {
 	}
 }
 
+// Only storage fixtures may borrow a mutable partition outside application.
+func (m *TopicManager) Partition(name string, id int) (*storage.Partition, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.partition(name, id)
+}
+
 func partition(t *testing.T, m *TopicManager, name string, id int) *storage.Partition {
 	t.Helper()
 	p, err := m.Partition(name, id)

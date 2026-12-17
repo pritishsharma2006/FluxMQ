@@ -12,8 +12,10 @@ type OffsetKey struct {
 	Partition       uint16
 }
 
+func ValidConsumerID(id string) bool { return consumerID.MatchString(id) }
+
 func EncodeGetCommittedOffset(k OffsetKey) ([]byte, error) {
-	if !consumerID.MatchString(k.Consumer) || !ValidTopicName(k.Topic) || k.Partition >= MaxPartitions {
+	if !ValidConsumerID(k.Consumer) || !ValidTopicName(k.Topic) || k.Partition >= MaxPartitions {
 		return nil, ErrPayload
 	}
 	b := make([]byte, 4+len(k.Consumer)+len(k.Topic))

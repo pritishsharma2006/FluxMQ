@@ -2,13 +2,16 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 
+	"github.com/pritishsharma2006/FluxMQ/internal/command"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
@@ -30,6 +33,9 @@ type managedTopic struct {
 // TopicManager requires exclusive ownership of its data directory. The lock
 // order is manager, partition, segment. A nil topics map means closed.
 type TopicManager struct {
+	executor                      Executor
+	failed                        atomic.Pointer[failure]
+	publish                       func(string, string) error
 	mu                            sync.RWMutex
 	root                          string
 	offsets                       *offsetStore
@@ -90,6 +96,7 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 		catalog = append(catalog, t)
 	}
 	m := &TopicManager{
+		publish:            os.Rename,
 		root:               root,
 		segmentSize:        cfg.SegmentSize,
 		codec:              storage.Codec{MaxKeySize: uint32(cfg.MaxKeySize), MaxValueSize: uint32(cfg.MaxMessageSize)},
@@ -110,6 +117,7 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open consumer offsets: %w", err), m.Close())
 	}
+	m.executor = &localExecutor{machine: m, gate: make(chan struct{}, 1)}
 	return m, nil
 }
 
@@ -137,29 +145,24 @@ func (m *TopicManager) load(t Topic) error {
 	return nil
 }
 
-// Create initializes and closes the staged partitions before publication.
+// Create submits a standalone topic creation.
+func (m *TopicManager) Create(name string, count int) error {
+	if err := (Topic{Version: metadataVersion, Name: name, PartitionCount: count}).validate(); err != nil {
+		return err
+	}
+	_, err := m.submit(context.Background(), command.CreateTopic{Name: name, Partitions: uint16(count)})
+	return err
+}
+
+// create initializes and closes the staged partitions before publication.
 // A failed or interrupted stage stays outside the published namespace.
 // Rename provides a publication point under exclusive directory ownership,
 // without guaranteeing directory-entry durability across power loss.
-func (m *TopicManager) Create(name string, count int) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.topics == nil {
-		return os.ErrClosed
-	}
+func (m *TopicManager) create(name string, count int) error {
 	t := Topic{Version: metadataVersion, Name: name, PartitionCount: count}
-	if err := t.validate(); err != nil {
-		return err
-	}
-	if _, ok := m.topics[name]; ok {
-		return fmt.Errorf("%w: %s", ErrTopicExists, name)
-	}
-	if m.published >= m.maxTopics || count > m.maxTotalPartitions-m.totalPartitions {
-		return ErrResourceLimit
-	}
 	dest := filepath.Join(m.root, name)
 	if _, err := os.Lstat(dest); err == nil {
-		return fmt.Errorf("%w: %s", ErrTopicExists, name)
+		return fmt.Errorf("unregistered destination %s: %w", name, ErrTopicExists)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -179,7 +182,7 @@ func (m *TopicManager) Create(name string, count int) error {
 	if err := writeMetadata(stage, t); err != nil {
 		return err
 	}
-	if err := os.Rename(stage, dest); err != nil {
+	if err := m.publish(stage, dest); err != nil {
 		return err
 	}
 	// Charge publication even if reopening fails. The directory is authoritative.
@@ -193,8 +196,8 @@ func (m *TopicManager) Create(name string, count int) error {
 }
 
 func (m *TopicManager) lookup(name string) (managedTopic, error) {
-	if m.topics == nil {
-		return managedTopic{}, os.ErrClosed
+	if err := m.health(); err != nil {
+		return managedTopic{}, err
 	}
 	if err := validateName(name); err != nil {
 		return managedTopic{}, err
@@ -218,8 +221,8 @@ func (m *TopicManager) Lookup(name string) (Topic, error) {
 func (m *TopicManager) List() ([]Topic, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.topics == nil {
-		return nil, os.ErrClosed
+	if err := m.health(); err != nil {
+		return nil, err
 	}
 	result := make([]Topic, 0, len(m.topics))
 	for _, t := range m.topics {
@@ -229,15 +232,7 @@ func (m *TopicManager) List() ([]Topic, error) {
 	return result, nil
 }
 
-// Partition borrows a manager-owned handle. Callers may inspect Recovery
-// and IndexError directly and must never close the handle themselves.
-// Manager closure can race a borrowed operation, which may return os.ErrClosed.
-func (m *TopicManager) Partition(name string, id int) (*storage.Partition, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.partition(name, id)
-}
-
+// Caller holds the manager lock through the full storage operation.
 func (m *TopicManager) partition(name string, id int) (*storage.Partition, error) {
 	t, err := m.lookup(name)
 	if err != nil {

@@ -113,7 +113,7 @@ func TestInterruptedCreation(t *testing.T) {
 	must(t, m.Create("orders", 1))
 	// Even an unregistered destination must never be replaced.
 	must(t, os.Mkdir(filepath.Join(m.root, "occupied"), 0700))
-	if err := m.Create("occupied", 1); !errors.Is(err, ErrTopicExists) {
+	if err := m.Create("occupied", 1); !errors.Is(err, ErrTopicExists) || !errors.Is(err, ErrStopped) {
 		t.Fatal(err)
 	}
 	must(t, os.Remove(filepath.Join(m.root, "occupied")))
