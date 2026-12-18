@@ -11,10 +11,22 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
 
+var (
+	ErrNotLeader          = errors.New("not leader")
+	ErrNotReady           = errors.New("broker not ready")
+	ErrConsensusUncertain = errors.New("consensus outcome uncertain")
+)
+
 func statusFor(err error) protocol.Status {
 	switch {
 	case err == nil:
 		return protocol.StatusOK
+	case errors.Is(err, ErrConsensusUncertain):
+		return protocol.StatusConsensusUncertain
+	case errors.Is(err, ErrNotReady):
+		return protocol.StatusNotReady
+	case errors.Is(err, ErrNotLeader):
+		return protocol.StatusNotLeader
 	case errors.Is(err, ErrStopped):
 		return protocol.StatusStorageFailure
 	case errors.Is(err, command.ErrInvalid), errors.Is(err, command.ErrType):
@@ -46,6 +58,9 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 	}
 	if m.failed.Load() != nil {
 		return protocol.StatusStorageFailure, nil
+	}
+	if m.distributed && r.Operation != protocol.OpCreateTopic && r.Operation != protocol.OpListTopics {
+		return protocol.StatusDistributedUnavailable, nil
 	}
 	switch r.Operation {
 	case protocol.OpCommitOffset:
@@ -82,6 +97,11 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 	case protocol.OpListTopics:
 		if protocol.DecodeEmpty(r.Payload) != nil {
 			return protocol.StatusInvalidRequest, nil
+		}
+		if m.distributed {
+			if _, err := m.submit(ctx, command.ReadFence{}); err != nil {
+				return statusFor(err), nil
+			}
 		}
 		topics, err := m.List()
 		if err != nil {

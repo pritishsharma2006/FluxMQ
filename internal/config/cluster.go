@@ -90,7 +90,11 @@ func ClaimDirectory(root, identity string) (bool, error) {
 			if strings.EqualFold(e.Name(), "raft") || strings.EqualFold(e.Name(), "raft.db") {
 				return false, errors.New("consensus data in standalone directory")
 			}
-		} else if e.Name() != "raft" || !e.IsDir() {
+		} else if strings.HasPrefix(identity, "materialized-v1\n") {
+			if !strings.HasPrefix(e.Name(), "run-") || !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				return false, fmt.Errorf("unexpected materialized entry %q", e.Name())
+			}
+		} else if (e.Name() != "raft" && e.Name() != "materialized") || !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			return false, fmt.Errorf("unexpected raft root entry %q", e.Name())
 		}
 	}

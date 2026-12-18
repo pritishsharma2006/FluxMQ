@@ -41,15 +41,15 @@ func run(cfg config.Config) (result error) {
 		if err != nil {
 			return fmt.Errorf("start experimental Raft: %w", err)
 		}
-		log.Printf("experimental Raft node %s started, persistent last index %d, client listener disabled", cfg.BrokerID, node.LastIndex())
+		log.Printf("Raft metadata node %s listening on %s, retained index %d", cfg.BrokerID, cfg.ListenAddr, node.LastIndex())
 		select {
 		case <-ctx.Done():
-		case <-node.Failed():
+		case <-node.Done():
 		}
 		closeErr := node.Close()
-		_, failure := node.Status()
+
 		log.Printf("experimental Raft node %s stopped", cfg.BrokerID)
-		return errors.Join(failure, closeErr)
+		return closeErr
 	}
 	manager, err := broker.OpenTopicManager(cfg)
 	if err != nil {

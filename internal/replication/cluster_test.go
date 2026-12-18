@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,18 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
 )
 
+func verification(cmd command.Command, l *raft.Log, state Result) (Result, error) {
+	_, ok := cmd.(command.CreateTopic)
+	state.Rejected = !ok
+	state.Digest = sha256.Sum256(append(state.Digest[:], l.Data...))
+	state.Count++
+	return state, nil
+}
+func newVerifier() *machine { return newMachine(verification) }
+func open(c config.Config, rc *raft.Config, out io.Writer) (*Node, error) {
+	return openNode(c, rc, out, verification)
+}
+
 func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -26,7 +39,7 @@ func check(t *testing.T, err error) {
 func configs(t *testing.T) [3]config.Config {
 	t.Helper()
 	var cfg [3]config.Config
-	var addr [3]string
+	var addr [6]string
 	for i := range addr {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		check(t, err)
@@ -36,6 +49,7 @@ func configs(t *testing.T) [3]config.Config {
 	for i := range cfg {
 		c := config.RegisterFlags(flag.NewFlagSet("test", flag.ContinueOnError))
 		c.Mode = "raft"
+		c.ListenAddr = addr[i+3]
 		c.BrokerID = fmt.Sprintf("n%d", i)
 		c.DataDir = t.TempDir()
 		c.RaftMembers = fmt.Sprintf("n0=%s,n1=%s,n2=%s", addr[0], addr[1], addr[2])
@@ -136,7 +150,7 @@ func (c *cluster) converge(t *testing.T, want Result) {
 }
 
 func probe(t *testing.T, name string) []byte {
-	b, err := verifyCodec.Encode(command.CreateTopic{Name: name, Partitions: 1})
+	b, err := entryCodec.Encode(command.CreateTopic{Name: name, Partitions: 1})
 	check(t, err)
 	return b
 }
@@ -148,7 +162,7 @@ func TestTCPCluster(t *testing.T) {
 	}
 	leader := c.leader(t)
 	follower := (leader + 1) % 3
-	_, err := c.nodes[follower].Propose(t.Context(), probe(t, "follower"))
+	_, err := c.nodes[follower].propose(t.Context(), probe(t, "follower"))
 	if !errors.Is(err, raft.ErrNotLeader) {
 		t.Fatal(err)
 	}
@@ -156,7 +170,7 @@ func TestTCPCluster(t *testing.T) {
 	propose := func(data []byte) Result {
 		t.Helper()
 		n := c.nodes[c.leader(t)]
-		got, err := n.Propose(t.Context(), data)
+		got, err := n.propose(t.Context(), data)
 		check(t, err)
 		want := expected.Apply(&raft.Log{Index: got.Index, Type: raft.LogCommand, Data: data})
 		if got != want || n.r.CommitIndex() < got.Index {
@@ -169,7 +183,7 @@ func TestTCPCluster(t *testing.T) {
 	if first.Count != 1 || first.Rejected {
 		t.Fatal(first)
 	}
-	other, err := verifyCodec.Encode(command.CommitOffset{Consumer: "pay", Topic: "x"})
+	other, err := entryCodec.Encode(command.CommitOffset{Consumer: "pay", Topic: "x"})
 	check(t, err)
 	if !propose(other).Rejected {
 		t.Fatal("expected logical rejection")
@@ -199,7 +213,7 @@ func TestTCPCluster(t *testing.T) {
 	c.stop(t, remaining)
 	minority := c.nodes[replacement]
 	// Submit immediately, including the interval before lease expiration.
-	_, err = minority.Propose(t.Context(), probe(t, "minority"))
+	_, err = minority.propose(t.Context(), probe(t, "minority"))
 	if err == nil || !(errors.Is(err, raft.ErrNotLeader) || errors.Is(err, ErrUncertain)) {
 		t.Fatalf("minority: %v", err)
 	}
@@ -245,13 +259,13 @@ func TestPendingShutdown(t *testing.T) {
 	data := probe(t, "pending")
 	canceled, stop := context.WithCancel(t.Context())
 	stop()
-	if _, err := n.Propose(canceled, data); !errors.Is(err, context.Canceled) {
+	if _, err := n.propose(canceled, data); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := n.Propose(t.Context(), make([]byte, MaxProposalBytes+1)); !errors.Is(err, ErrSize) {
+	if _, err := n.propose(t.Context(), make([]byte, MaxProposalBytes+1)); !errors.Is(err, ErrSize) {
 		t.Fatal(err)
 	}
-	if _, err := n.Propose(t.Context(), nil); !errors.Is(err, command.ErrInvalid) {
+	if _, err := n.propose(t.Context(), nil); !errors.Is(err, command.ErrInvalid) {
 		t.Fatal(err)
 	}
 	// Pause application after admission. Timed-out requests keep their slots.
@@ -263,17 +277,17 @@ func TestPendingShutdown(t *testing.T) {
 		}
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	_, err := n.Propose(ctx, data)
+	_, err := n.propose(ctx, data)
 	cancel()
 	if !errors.Is(err, ErrUncertain) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 	done := make(chan error, MaxPending)
 	for range MaxPending - 1 {
-		go func() { _, err := n.Propose(t.Context(), data); done <- err }()
+		go func() { _, err := n.propose(t.Context(), data); done <- err }()
 	}
 	until(t, "bounded pending slots", func() bool { return len(n.pending) == MaxPending })
-	if _, err := n.Propose(t.Context(), data); !errors.Is(err, ErrBusy) {
+	if _, err := n.propose(t.Context(), data); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}
 	closed := make(chan error, 1)
@@ -292,7 +306,7 @@ func TestPendingShutdown(t *testing.T) {
 		t.Fatal("shutdown deadlock")
 	}
 	check(t, n.Close())
-	if _, err := n.Propose(t.Context(), data); !errors.Is(err, raft.ErrRaftShutdown) {
+	if _, err := n.propose(t.Context(), data); !errors.Is(err, raft.ErrRaftShutdown) {
 		t.Fatal(err)
 	}
 	if len(n.pending) != 0 {

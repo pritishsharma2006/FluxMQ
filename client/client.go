@@ -186,7 +186,7 @@ func (c *Client) exchange(ctx context.Context, op protocol.Operation, limit int6
 		}
 		brokerErr := &BrokerError{Status: Status(resp.Status)}
 		// Publication or synchronization may have failed after writing data.
-		if mutation && (resp.Status == protocol.StatusStorageFailure || resp.Status == protocol.StatusInternalError) {
+		if mutation && (resp.Status == protocol.StatusStorageFailure || resp.Status == protocol.StatusInternalError || resp.Status == protocol.StatusConsensusUncertain) {
 			return errors.Join(ErrUncertain, brokerErr)
 		}
 		return brokerErr

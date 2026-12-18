@@ -1,15 +1,14 @@
-// Package replication runs an experimental, consensus-only FluxMQ node.
-// No public broker operation is served or materialized here.
+// Package replication runs the Raft-backed metadata broker.
 package replication
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
 
 	"github.com/hashicorp/raft"
+	"github.com/pritishsharma2006/FluxMQ/internal/broker"
 	"github.com/pritishsharma2006/FluxMQ/internal/command"
 )
 
@@ -17,29 +16,34 @@ const MaxProposalBytes = 64 << 10
 
 var (
 	ErrSnapshots = errors.New("complete snapshots unavailable")
-	ErrSize      = errors.New("verification proposal exceeds 64 KiB")
-	verifyCodec  = command.Codec{MaxKeySize: MaxProposalBytes, MaxValueSize: MaxProposalBytes}
+	ErrSize      = errors.New("encoded proposal exceeds 64 KiB")
+	entryCodec   = command.Codec{MaxKeySize: MaxProposalBytes, MaxValueSize: MaxProposalBytes}
 )
 
-// Result records the ordered verification stream, never a broker acknowledgement.
-// Only CreateTopic-shaped probes are accepted. Other valid commands demonstrate
-// logical rejection and are still part of the committed stream.
+// Result associates a logical outcome with the exact committed entry.
 type Result struct {
-	Index, Count uint64
-	Digest       [sha256.Size]byte
-	Rejected     bool
+	Index   uint64
+	Logical broker.Result
+	// The isolated verification tests use these fields only.
+	Count    uint64
+	Digest   [32]byte
+	Rejected bool
 }
 
-type verifier struct {
+type transition func(command.Command, *raft.Log, Result) (Result, error)
+type machine struct {
+	apply   transition
 	mu      sync.Mutex
 	state   Result
 	failure error
 	failed  chan struct{}
 }
 
-func newVerifier() *verifier { return &verifier{failed: make(chan struct{})} }
+func newMachine(apply transition) *machine {
+	return &machine{apply: apply, failed: make(chan struct{})}
+}
 
-func (f *verifier) status() (Result, error) {
+func (f *machine) status() (Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.state, f.failure
@@ -49,10 +53,10 @@ func decode(data []byte) (command.Command, error) {
 	if len(data) > MaxProposalBytes {
 		return nil, ErrSize
 	}
-	return verifyCodec.Decode(data)
+	return entryCodec.Decode(data)
 }
 
-func (f *verifier) Apply(l *raft.Log) any {
+func (f *machine) Apply(l *raft.Log) any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failure != nil {
@@ -62,24 +66,22 @@ func (f *verifier) Apply(l *raft.Log) any {
 	if err == nil && (l.Type != raft.LogCommand || l.Index <= f.state.Index) {
 		err = errors.New("invalid application order or entry type")
 	}
+	var result Result
+	if err == nil {
+		result, err = f.apply(cmd, l, f.state)
+	}
 	if err != nil {
-		f.failure = fmt.Errorf("committed verification entry %d: %w", l.Index, err)
+		f.failure = fmt.Errorf("committed entry %d: %w", l.Index, err)
 		close(f.failed)
 		return f.failure
 	}
-	_, accepted := cmd.(command.CreateTopic)
-	h := sha256.New()
-	h.Write(f.state.Digest[:])
-	h.Write(l.Data)
-	h.Sum(f.state.Digest[:0])
-	f.state.Count++
-	f.state.Index = l.Index
-	f.state.Rejected = !accepted
+	result.Index = l.Index
+	f.state = result
 	return f.state
 }
 
-func (*verifier) Snapshot() (raft.FSMSnapshot, error) { return nil, ErrSnapshots }
-func (*verifier) Restore(r io.ReadCloser) error       { return errors.Join(ErrSnapshots, r.Close()) }
+func (*machine) Snapshot() (raft.FSMSnapshot, error) { return nil, ErrSnapshots }
+func (*machine) Restore(r io.ReadCloser) error       { return errors.Join(ErrSnapshots, r.Close()) }
 
 // Reject both local persistence and incoming InstallSnapshot. A discard sink
 // that reports success could authorize unsafe compaction.

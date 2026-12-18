@@ -296,7 +296,7 @@ func TestInvalidRecordCollection(t *testing.T) {
 
 func TestBrokerErrors(t *testing.T) {
 	c := pipeClient(t, DefaultConfig(), func(peer net.Conn) {
-		for status := p.StatusInvalidRequest; status <= p.StatusStorageFailure; status++ {
+		for status := p.StatusInvalidRequest; status <= p.StatusConsensusUncertain; status++ {
 			r, err := codec.ReadRequest(peer)
 			if err != nil {
 				t.Error(err)
@@ -310,13 +310,13 @@ func TestBrokerErrors(t *testing.T) {
 			}
 		}
 	})
-	for status := StatusInvalidRequest; status <= StatusStorageFailure; status++ {
+	for status := StatusInvalidRequest; status <= StatusConsensusUncertain; status++ {
 		err := c.CreateTopic(t.Context(), "a", 1)
 		var be *BrokerError
 		if !errors.As(err, &be) || be.Status != status || be.Error() == "" {
 			t.Fatal(err)
 		}
-		if errors.Is(err, ErrUncertain) != (status == StatusStorageFailure || status == StatusInternalError) {
+		if errors.Is(err, ErrUncertain) != (status == StatusStorageFailure || status == StatusInternalError || status == StatusConsensusUncertain) {
 			t.Fatal(err)
 		}
 	}

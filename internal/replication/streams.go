@@ -9,19 +9,20 @@ import (
 )
 
 // HashiCorp NetworkTransport owns the RPC protocol and outbound pool.
-// Close accepted sockets too, including idle peers blocked in a read.
+// Track both directions so shutdown also interrupts active RPCs and handshakes.
 type streams struct {
 	net.Listener
+	compatibility
 	mu     sync.Mutex
-	active map[*inbound]struct{}
+	active map[*peerConn]struct{}
 }
 
-type inbound struct {
+type peerConn struct {
 	net.Conn
 	owner *streams
 }
 
-func (c *inbound) Close() error {
+func (c *peerConn) Close() error {
 	c.owner.mu.Lock()
 	// Shutdown takes ownership of every connection still in the map.
 	// A handler returning from a blocked read must not close it again.
@@ -35,23 +36,64 @@ func (c *inbound) Close() error {
 }
 
 func (s *streams) Dial(address raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
-	return net.DialTimeout("tcp", string(address), timeout)
+	if timeout <= 0 || timeout > 2*time.Second {
+		timeout = 2 * time.Second
+	}
+	s.mu.Lock()
+	closed := s.active == nil
+	s.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	deadline := time.Now().Add(timeout)
+	raw, err := net.DialTimeout("tcp", string(address), timeout)
+	if err != nil {
+		return nil, err
+	}
+	c, err := s.track(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.exchange(c, address, deadline); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
 }
+
 func (s *streams) Accept() (net.Conn, error) {
+	for {
+		c, err := s.accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := s.exchange(c, "", time.Now().Add(2*time.Second)); err == nil {
+			return c, nil
+		}
+		c.Close()
+	}
+}
+
+func (s *streams) accept() (net.Conn, error) {
 	c, err := s.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
+	return s.track(c)
+}
+
+func (s *streams) track(c net.Conn) (net.Conn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active == nil {
 		c.Close()
 		return nil, net.ErrClosed
 	}
-	conn := &inbound{c, s}
+	conn := &peerConn{c, s}
 	s.active[conn] = struct{}{}
 	return conn, nil
 }
+
 func (s *streams) Close() error {
 	err := s.Listener.Close()
 	s.mu.Lock()

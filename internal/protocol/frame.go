@@ -43,17 +43,21 @@ const (
 type Status uint16
 
 const (
-	StatusOK                   Status = 0
-	StatusInvalidRequest       Status = 1
-	StatusTopicNotFound        Status = 2
-	StatusInvalidPartition     Status = 3
-	StatusTopicExists          Status = 4
-	StatusInternalError        Status = 5
-	StatusUnsupportedOperation Status = 6
-	StatusOffsetOutOfRange     Status = 7
-	StatusFetchTooSmall        Status = 8
-	StatusResourceLimit        Status = 9
-	StatusStorageFailure       Status = 10
+	StatusOK                     Status = 0
+	StatusInvalidRequest         Status = 1
+	StatusTopicNotFound          Status = 2
+	StatusInvalidPartition       Status = 3
+	StatusTopicExists            Status = 4
+	StatusInternalError          Status = 5
+	StatusUnsupportedOperation   Status = 6
+	StatusOffsetOutOfRange       Status = 7
+	StatusFetchTooSmall          Status = 8
+	StatusResourceLimit          Status = 9
+	StatusStorageFailure         Status = 10
+	StatusNotLeader              Status = 11
+	StatusDistributedUnavailable Status = 12
+	StatusNotReady               Status = 13
+	StatusConsensusUncertain     Status = 14
 )
 
 // Callers can use errors.Is to distinguish truncation, impossible framing,
@@ -108,7 +112,7 @@ func validate(version uint16, op Operation, status Status) error {
 	if op < OpProduce || op > OpGetCommittedOffset {
 		return fmt.Errorf("%w: %d", ErrInvalidOperation, op)
 	}
-	if status > StatusStorageFailure {
+	if status > StatusConsensusUncertain {
 		return fmt.Errorf("%w: %d", ErrInvalidStatus, status)
 	}
 	return nil

@@ -20,7 +20,7 @@ import (
 
 func reject(t *testing.T, c config.Config) error {
 	t.Helper()
-	n, err := Open(c)
+	n, err := open(c, raft.DefaultConfig(), io.Discard)
 	if n != nil {
 		n.Close()
 	}
@@ -144,11 +144,11 @@ func TestStartupCleanup(t *testing.T) {
 func TestIdleStreamShutdown(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	check(t, err)
-	s := &streams{Listener: ln, active: make(map[*inbound]struct{})}
+	s := &streams{Listener: ln, active: make(map[*peerConn]struct{})}
 	peer, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
 	check(t, err)
 	defer peer.Close()
-	conn, err := s.Accept()
+	conn, err := s.accept()
 	check(t, err)
 	check(t, s.Close())
 	check(t, conn.Close())
@@ -178,7 +178,7 @@ func TestVerifierFailure(t *testing.T) {
 	if state, failure := n.Status(); failure != err || state.Count != 0 {
 		t.Fatal(state, failure)
 	}
-	if _, failure := n.Propose(t.Context(), probe(t, "blocked")); failure != err {
+	if _, failure := n.propose(t.Context(), probe(t, "blocked")); failure != err {
 		t.Fatal(failure)
 	}
 	f = newVerifier()

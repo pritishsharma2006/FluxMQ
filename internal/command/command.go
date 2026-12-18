@@ -15,6 +15,7 @@ const (
 	createTopic   uint16 = 1
 	produce       uint16 = 2
 	commitOffset  uint16 = 3
+	readFence     uint16 = 4
 	AutoPartition uint16 = 65535
 )
 
@@ -28,6 +29,10 @@ var (
 
 // Commands are values. Keep their buffers unchanged until Encode or Execute returns.
 type Command interface{ command() }
+
+type ReadFence struct{}
+
+func (ReadFence) command() {}
 
 type CreateTopic struct {
 	Name       string
@@ -55,6 +60,8 @@ type Codec struct{ MaxKeySize, MaxValueSize uint32 }
 // available capacity and current log end at the command's position in the order.
 func (c Codec) Validate(cmd Command) error {
 	switch v := cmd.(type) {
+	case ReadFence:
+		return nil
 	case CreateTopic:
 		if !protocol.ValidTopicName(v.Name) || v.Partitions == 0 || v.Partitions > protocol.MaxPartitions {
 			return ErrInvalid
@@ -95,6 +102,8 @@ func (c Codec) Encode(cmd Command) ([]byte, error) {
 	var payload []byte
 	var err error
 	switch v := cmd.(type) {
+	case ReadFence:
+		return be.AppendUint16(header, readFence), nil
 	case CreateTopic:
 		header = be.AppendUint16(header, createTopic)
 		payload, err = protocol.EncodeCreate(protocol.TopicInfo(v))
@@ -125,6 +134,11 @@ func (c Codec) Decode(b []byte) (Command, error) {
 	}
 	var cmd Command
 	switch be.Uint16(b[2:]) {
+	case readFence:
+		if len(b) != 4 {
+			return nil, ErrInvalid
+		}
+		cmd = ReadFence{}
 	case createTopic:
 		t, err := protocol.DecodeCreate(b[4:])
 		if err != nil {

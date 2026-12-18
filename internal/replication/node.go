@@ -9,10 +9,13 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/pritishsharma2006/FluxMQ/internal/broker"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
+	"github.com/pritishsharma2006/FluxMQ/internal/server"
 )
 
 const (
@@ -25,12 +28,18 @@ var (
 	ErrUncertain = errors.New("proposal outcome uncertain")
 )
 
-// Node owns only consensus resources. The verification path is internal.
+// Node owns the client service, Raft runtime and one fresh materialization.
 type Node struct {
 	r         *raft.Raft
 	transport *raft.NetworkTransport
 	db        *store
-	fsm       *verifier
+	fsm       *machine
+	manager   *broker.TopicManager
+	readyTerm atomic.Uint64
+	clients   *server.Server
+	served    chan struct{}
+	serveErr  error
+	done      chan struct{}
 	pending   chan struct{}
 	mu        sync.Mutex
 	stopping  chan struct{}
@@ -39,13 +48,12 @@ type Node struct {
 	closeErr  error
 }
 
-// Open never opens the standalone broker. Bind before claiming a new root
-// so a listener conflict cannot consume bootstrap authorization.
+// Open starts a metadata-only node with a fresh committed-entry target.
 func Open(cfg config.Config) (*Node, error) {
-	return open(cfg, raft.DefaultConfig(), nil)
+	return openNode(cfg, raft.DefaultConfig(), nil, nil)
 }
 
-func open(cfg config.Config, rc *raft.Config, output io.Writer) (*Node, error) {
+func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply transition) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -58,12 +66,22 @@ func open(cfg config.Config, rc *raft.Config, output io.Writer) (*Node, error) {
 	}
 	var peers raft.Configuration
 	var bind string
-	identity := "raft-v1\n" + cfg.BrokerID + "\n"
-	for _, v := range members {
+	if err := safeRoot(cfg.DataDir); err != nil {
+		return nil, err
+	}
+	purpose := "metadata-v1"
+	if testApply != nil {
+		purpose = "verification-v1"
+	}
+	compat := compatibility{digest: fingerprint(cfg, members, purpose)}
+	identity := fmt.Sprintf("raft-v2\n%s\n%x\n", cfg.BrokerID, compat.digest)
+	for i, v := range members {
+		compat.peers[i] = raft.ServerAddress(v.Address)
 		identity += v.ID + "=" + v.Address + "\n"
 		peers.Servers = append(peers.Servers, raft.Server{ID: raft.ServerID(v.ID), Address: raft.ServerAddress(v.Address), Suffrage: raft.Voter})
 		if v.ID == cfg.BrokerID {
 			bind = v.Address
+			compat.local = byte(i)
 		}
 	}
 	rc.LocalID = raft.ServerID(cfg.BrokerID)
@@ -88,8 +106,17 @@ func open(cfg config.Config, rc *raft.Config, output io.Writer) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(err, listener.Close())
 	}
-	trans := raft.NewNetworkTransport(&streams{Listener: listener, active: make(map[*inbound]struct{})}, 3, 2*time.Second, output)
-	n := &Node{transport: trans, db: db, fsm: newVerifier(), pending: make(chan struct{}, MaxPending), stopping: make(chan struct{})}
+	trans := raft.NewNetworkTransport(&streams{Listener: listener, compatibility: compat, active: make(map[*peerConn]struct{})}, 3, 2*time.Second, output)
+	n := &Node{transport: trans, db: db, done: make(chan struct{}), pending: make(chan struct{}, MaxPending), stopping: make(chan struct{})}
+	if testApply == nil {
+		n.manager, err = materialize(cfg, identity, n)
+		if err != nil {
+			return nil, errors.Join(err, n.Close())
+		}
+		n.fsm = newMachine(metadataTransition(n.manager))
+	} else {
+		n.fsm = newMachine(testApply)
+	}
 	existing, err := raft.HasExistingState(db, db, noSnapshots{})
 	if err == nil && cfg.Bootstrap {
 		if existing {
@@ -108,6 +135,11 @@ func open(cfg config.Config, rc *raft.Config, output io.Writer) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(err, n.Close())
 	}
+	if n.manager != nil {
+		if err := n.startClients(cfg); err != nil {
+			return nil, errors.Join(err, n.Close())
+		}
+	}
 	return n, nil
 }
 
@@ -121,15 +153,18 @@ type outcome struct {
 	err    error
 }
 
-// Propose is for in-process consensus verification only. Apply's timeout
-// bounds enqueue, not commitment. The slot remains charged after caller
+// Apply's timeout bounds enqueue only. The slot remains charged after caller
 // cancellation until the actual future resolves.
-func (n *Node) Propose(ctx context.Context, data []byte) (Result, error) {
+func (n *Node) propose(ctx context.Context, data []byte) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	if _, err := decode(data); err != nil {
+	cmd, err := decode(data)
+	if err != nil {
 		return Result{}, err
+	}
+	if n.manager != nil && !metadataCommand(cmd) {
+		return Result{}, ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, proposalTimeout)
 	defer cancel()
@@ -215,18 +250,45 @@ func (n *Node) Propose(ctx context.Context, data []byte) (Result, error) {
 func (n *Node) Close() error {
 	n.once.Do(func() {
 		n.mu.Lock()
-		close(n.stopping)
+		if n.stopping != nil {
+			close(n.stopping)
+		}
 		n.mu.Unlock()
-		// Drain admitted futures while Raft can still finish applying committed
-		// entries or step down on loss of its lease.
+		if n.clients != nil {
+			n.clients.Shutdown()
+		}
+		if n.served != nil {
+			<-n.served
+			if !errors.Is(n.serveErr, net.ErrClosed) {
+				n.closeErr = errors.Join(n.closeErr, n.serveErr)
+			}
+		}
+		// Cut both directions, including pooled and pipelined connections.
+		// The three-voter leader must lose its lease and reject uncommitted
+		// futures even if peers were answering heartbeats but not replicating.
+		// Raft 1.8 can abandon queued FSM batches on Shutdown, so keep its
+		// application loop alive until all admitted Apply futures resolve.
+		if n.transport != nil {
+			n.closeErr = errors.Join(n.closeErr, n.transport.Close())
+			n.transport.CloseStreams()
+		}
 		n.workers.Wait()
 		if n.r != nil {
-			n.closeErr = n.r.Shutdown().Error() // waits, then closes the transport
-		} else {
-			n.closeErr = n.transport.Close()
+			n.closeErr = errors.Join(n.closeErr, n.r.Shutdown().Error())
 		}
-		n.transport.CloseStreams()
-		n.closeErr = errors.Join(n.closeErr, n.db.Close())
+		if n.db != nil {
+			n.closeErr = errors.Join(n.closeErr, n.db.Close())
+		}
+		if n.manager != nil {
+			n.closeErr = errors.Join(n.closeErr, n.manager.Close())
+		}
+		if n.fsm != nil && n.manager != nil {
+			_, failure := n.Status()
+			n.closeErr = errors.Join(n.closeErr, failure)
+		}
+		if n.done != nil {
+			close(n.done)
+		}
 	})
 	return n.closeErr
 }

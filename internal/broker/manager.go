@@ -33,6 +33,7 @@ type managedTopic struct {
 // TopicManager requires exclusive ownership of its data directory. The lock
 // order is manager, partition, segment. A nil topics map means closed.
 type TopicManager struct {
+	distributed                   bool
 	executor                      Executor
 	failed                        atomic.Pointer[failure]
 	publish                       func(string, string) error
@@ -60,6 +61,29 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 	if _, err := config.ClaimDirectory(cfg.DataDir, "standalone"); err != nil {
 		return nil, err
 	}
+	return openManager(cfg, nil)
+}
+
+// OpenMaterialized creates a new catalog under a freshly claimed generation.
+// Existing derived state is never a replay target.
+func OpenMaterialized(cfg config.Config, executor Executor) (*TopicManager, error) {
+	if cfg.Mode != "raft" || executor == nil {
+		return nil, errors.New("distributed executor required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	fresh, err := config.ClaimDirectory(cfg.DataDir, "derived-v1")
+	if err != nil {
+		return nil, err
+	}
+	if !fresh {
+		return nil, errors.New("refusing to reuse a materialized generation")
+	}
+	return openManager(cfg, executor)
+}
+
+func openManager(cfg config.Config, executor Executor) (*TopicManager, error) {
 	root, err := filepath.Abs(filepath.Join(cfg.DataDir, "topics"))
 	if err != nil {
 		return nil, err
@@ -123,7 +147,12 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("open consumer offsets: %w", err), m.Close())
 	}
-	m.executor = &localExecutor{machine: m, gate: make(chan struct{}, 1)}
+	if executor == nil {
+		executor = &localExecutor{machine: m, gate: make(chan struct{}, 1)}
+	} else {
+		m.distributed = true
+	}
+	m.executor = executor
 	return m, nil
 }
 

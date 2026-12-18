@@ -2,8 +2,7 @@
 
 FluxMQ defaults to a standalone Go message broker with persistent partition
 logs. Use the Go SDK or `fluxctl` to manage topics, produce and fetch messages,
-and save manual consumer offsets. CP-15 adds an experimental Raft runtime
-for consensus verification only. **Broker data is still standalone.**
+and save manual consumer offsets. Raft mode replicates topic metadata across three voters.
 
 ## Build and test
 
@@ -44,113 +43,134 @@ cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
 
-## Experimental three-node Raft mode (CP-15)
+## Three-node Raft metadata mode (CP-16)
 
-Use `-mode standalone` (the default) for all client examples. With
-`-mode raft`, FluxMQ starts **only** the consensus runtime. It never opens
-the topic manager or binds the client listener, even on the leader. No SDK
-or CLI operation is available in this mode. There is no standalone fallback.
-This experimental cluster has no authentication or TLS. Use trusted,
-isolated loopback endpoints. It is unsuitable for production.
+Only **CreateTopic** and **ListTopics** are available, on the elected leader.
+Produce, Fetch, CommitOffset and GetCommittedOffset remain standalone-only.
+Use trusted loopback connections and dedicated, exclusively owned directories.
+Neither TCP service has authentication or TLS. Peer compatibility checks
+detect configuration mistakes and cannot defend against dishonest peers.
 
 ### Start a local cluster
 
-From the repository root run `go build -o fluxmq.exe ./cmd/fluxmq`.
-Use three PowerShell terminals in the same checkout. Run this assignment
-in **each** terminal.
+Build both programs in PowerShell.
+
+```powershell
+go build -o fluxmq.exe ./cmd/fluxmq
+go build -o fluxctl.exe ./cmd/fluxctl
+```
+
+In each of three terminals set the same membership, then run one node
+per terminal in the order shown. Use empty CP-16 roots. Old CP-15
+verification logs can contain topic-shaped test commands and are rejected.
 
 ```powershell
 $members = 'n0=127.0.0.1:8101,n1=127.0.0.1:8102,n2=127.0.0.1:8103'
+.\fluxmq.exe -mode raft -broker-id n1 -listen 127.0.0.1:7102 -raft-members $members -data-dir data/meta-n1
+.\fluxmq.exe -mode raft -broker-id n2 -listen 127.0.0.1:7103 -raft-members $members -data-dir data/meta-n2
+.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/meta-n0 -bootstrap
 ```
 
-Run one command per terminal. Start the two waiting voters first.
+Only the lexicographically first voter can bootstrap, once. For **every
+restart** use the same IDs, roots and fixed voter addresses and omit
+`-bootstrap`. Start at least two voters. The optional `-raft-bind` must
+match the local advertised IP and port. There is no dynamic membership.
+Use Ctrl+C for graceful shutdown. Never reinitialize a lost voter as a
+shortcut to recovery.
+
+Find the latest election in the broker logs. For example, when n0 is
+leader, point the CLI at its client port.
 
 ```powershell
-.\fluxmq.exe -mode raft -broker-id n1 -listen 127.0.0.1:7102 -raft-members $members -data-dir data/raft-n1
-.\fluxmq.exe -mode raft -broker-id n2 -listen 127.0.0.1:7103 -raft-members $members -data-dir data/raft-n2
-.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/raft-n0 -bootstrap
+.\fluxctl.exe create-topic --addr 127.0.0.1:7101 --topic orders --partitions 2
+.\fluxctl.exe list-topics --addr 127.0.0.1:7101
 ```
 
-The examples assume new, empty directories. The only voter allowed to
-bootstrap is the lexicographically first ID (`n0` here). Pass `-bootstrap`
-only on that voter's first start. Bootstrap writes all three voters in the
-initial configuration. Peers learn it through normal Raft traffic. Starting
-all three with blank stores and no bootstrap cannot elect a leader.
+### Readiness, commitment and errors
 
-Use Ctrl+C to stop. Restart each voter with its original directory and
-membership. **Omit `-bootstrap` on every restart**, including n0.
+Opening the listener does not establish readiness. A healthy leader must
+apply a quorum-committed fence in its current term before admitting the
+first create. Each create then requires its own quorum commitment and
+local application. Healthy followers apply independently in log order.
+Duplicate names and capacity rejections are deterministic logical results.
 
-```powershell
-.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/raft-n0
-```
+Every list submits a **new** v1 command (hex `00 01 00 04`). The fence
+changes no broker state. Ordered application proves that every preceding
+committed entry has finished locally. The node rechecks its leadership
+and term after application and copies a sorted catalog under the manager
+read lock. The read linearizes at the committed prefix represented by
+that copy, at least through the fence. Concurrent creates may appear if
+already applied. A leadership change detected at the recheck rejects the
+read. Later leadership loss need not cancel a valid reply in flight.
+The reply makes no claim about leadership or freshness at delivery.
+An isolated former leader cannot commit a fresh fence.
 
-Each node uses the same three unique case-sensitive IDs and three distinct
-concrete IP:port endpoints. Voter order in the flag is immaterial. An ID
-starts with an ASCII letter or digit and can then contain ASCII letters,
-digits, underscores and hyphens (64 characters total). The local
-`-broker-id` must occur in the list. Its endpoint doubles as bind and
-advertised address. Optional `-raft-bind` must match it. No DNS, wildcard
-advertisement or address translation is supported. Reserve a separate
-`-listen` address for future client use. Raft uses HashiCorp's TCP network
-transport with a two-second RPC timeout and up to three pooled outbound
-connections per peer. Unreachable voters can cause warning logs and elections.
+| v1 status | Meaning |
+|---|---|
+| 11 | Not leader. Select the current leader manually. |
+| 12 | Distributed operation unavailable on all nodes. |
+| 13 | Broker not ready, including failed readiness fences and full admission. |
+| 14 | Consensus outcome uncertain. Check the catalog before retrying. |
 
-### Persistence, bootstrap and recovery
+Statuses 11–13 reject a mutation before submission. A lost reply, leadership
+loss during replication or local failure after submission can leave it
+committed. The SDK flags uncertain mutations with `client.ErrUncertain`
+and fluxctl uses exit 3. Neither retries nor discovers leaders automatically.
+A node accepts at most 32 outstanding proposals of at most 64 KiB each.
+Each caller waits up to five seconds per proposal within its request deadline.
+Cancellation before submission prevents application. Once submitted, the
+slot remains occupied until the actual future resolves, even after timeout.
 
-Raft v1.8.0 and raft-boltdb/v2 v2.4.1 support the repository's Go 1.25.5
-toolchain. Each root must have one owner. Never use a standalone directory
-as a voter directory, share directories, copy one voter's files to another
-or change membership in place.
+### Compatibility and recovery
+
+The versioned SHA-256 manifest covers sorted voter IDs and addresses,
+metadata state-machine and command versions, maximum topics, total and
+per-topic partition limits, offset capacity, key and value limits, record
+overhead, segment size and proposal limit. Change the version for changes
+to logical semantics. There is no retained-data quota today. Local client
+ports, paths, frame sizes, connection budgets and deadlines can differ.
+Both peers exchange the digest and voter position before any Raft RPC.
+A mismatch prevents voting and replication across that connection. The
+root marker and Bolt identity also reject local configuration drift.
 
 ```text
-data/raft-n0/
-  fluxmq.mode       mode, local ID and canonical static membership
-  raft/raft.db      synchronized BoltDB log and stable term/vote store
+data/meta-n0/
+  fluxmq.mode                        node, manifest digest and membership
+  raft/raft.db                       authoritative log, votes and stable state
+  materialized/
+    fluxmq.mode                      derived directory ownership and identity
+    run-<random>/                    fresh generation for each startup
+      fluxmq.mode                    derived-v1
+      topics/<name>/metadata.json
+      topics/<name>/partition-000000/
 ```
 
-Legacy standalone roots acquire a standalone marker. A new Raft root must
-be empty. Existing markers, database identity, term and vote fields, retained
-log sequence, logical entry checksums and initial configuration are checked
-on reopen. The runtime rejects rebootstrap and incompatible or incomplete
-state. It never automatically clears history or retries a failed bootstrap.
-Preserve the entire directory for investigation if startup fails.
+Keep standalone data separate. Avoid parent traversal and nesting roots.
+Do not link, share or modify live roots.
+Startup checks directory types and ownership, validates retained checksums
+and the initial membership, and opens a fresh empty generation. Only Raft
+delivers committed entries for reconstruction. A persisted conflicting
+suffix can be replaced before application. Damaged or interrupted old
+generations are never replay targets. FluxMQ leaves them on disk for
+inspection and never recursively deletes a configured directory.
 
-One group elects one cluster-wide leader. Two votes form a majority.
-Leadership alone cannot establish current quorum. The internal verification
-path waits for Raft commitment **and** the FSM result. One unavailable voter
-allows progress. A minority cannot acknowledge new proposals. Raft may
-replace a conflicting uncommitted suffix when connectivity returns.
+A committed decode or storage failure latches the first cause, blocks
+further application and signals a supervisor. It stops clients and disconnects Raft peers.
+The leader loses its lease, resolving outstanding uncommitted proposals.
+Committed proposals drain while the FSM is still running. The supervisor
+then stops Raft and closes stores before the process exits
+with an error. Repair the local problem and restart using the original
+consensus store. No replica can undo a committed create on other nodes.
+No manager lock is held while waiting for Raft. Slow storage can delay
+both application and shutdown.
 
-The verification FSM starts empty on every restart. Raft supplies committed
-commands in order as quorum is re-established. Startup never blindly applies
-the log tail. The verifier decodes CP-14 bytes, records a rolling SHA-256
-digest and command count, and returns the applied index and logical outcome.
-CreateTopic-shaped probes are accepted, while other valid commands exercise
-logical rejection. No topics, messages or offsets are materialized. Malformed
-committed input or invalid application order latches the first error, blocks
-further successful application and signals the executable to shut down.
-
-Verification proposals are internal to Go tests. Limits are 64 KiB per
-entry, 32 outstanding per node and five seconds per caller, shortened by
-the caller's deadline. A timeout, cancellation after submission or leadership
-loss can leave an uncertain result. Never infer rollback or retry blindly.
-Admission stays charged until the Raft future resolves. Shutdown closes
-admission, drains admitted futures, waits for Raft and its transport to stop,
-then closes BoltDB. Blocking disk operations can delay shutdown.
-
-The automatic snapshot threshold is set to the maximum u64. The FSM and
-snapshot store refuse creation and restoration, and prefix removal is
-disabled. **History grows without bound** until complete snapshots are
-available. Monitor disk space and allow time to scan retained history.
-No production replay, snapshot or compaction guarantee is provided.
-
-Run `go test -v -count=1 -timeout=90s -run TestTCPCluster ./internal/replication`
-to exercise real loopback elections, majority commits, leader loss, minority
-rejection, catch-up and restart without a public administration endpoint.
+Snapshots, restore and prefix compaction are disabled. Retain the entire
+history. Every list adds a log entry, full replay costs grow with history,
+and old generations consume disk. Monitor space and open handles.
 
 ## Deterministic application (CP-14)
 
-CreateTopic, Produce and CommitOffset enter one local executor through
+In standalone mode CreateTopic, Produce and CommitOffset enter one local executor through
 `Executor.Execute(ctx, cmd)`. The standalone path passes typed values
 directly, avoiding another payload copy. The handler validates framing and
 reserves any success payload before submission. It samples the Produce
@@ -179,6 +199,7 @@ are independent of TCP operation codes.
 | 1 CreateTopic | topic, u16 partition count (1–64) | 7 + T |
 | 2 Produce | signed i64 Unix milliseconds, topic, u16 partition, u32 key length, u32 value length, key bytes, value bytes | 23 + T + K + V |
 | 3 CommitOffset | consumer, topic, u16 partition, u64 next offset | 16 + C + T |
+| 4 ReadFence | No payload | 4 |
 
 Topic and consumer each start with a u8 byte length then T or C ASCII
 bytes (1–64, using the same validation as the standalone API). IDs are
@@ -223,24 +244,13 @@ Shutdown drains handlers before taking the manager lock to close partitions.
   Investigate and restart with verified storage. A failed derived index
   alone preserves acknowledged records and sequential fallback.
 
-### Future broker integration (CP-16 and CP-17)
+### CP-17 integration requirements
 
-There is no distributed broker read or write guarantee today. CP-16 must
-connect the command executor to consensus and replace the verifier with
-ordered broker application, preserving deterministic rejections and
-isolating any failed replica. CP-17 must establish safe recovery before
-serving reconstructed state. Every node must materialize all partitions with
-identical validation rules and limits (topic count, partition counts, key
-and value sizes, segment sizing and offset capacity). Apply committed
-entries in order. Acknowledge only after quorum commitment and successful
-application. Isolate or terminate a replica on decode or authoritative
-application failure. Never skip a committed entry. Leader reads will need
-leadership validation and a committed read fence applied locally.
-
-Distributed recovery must rebuild clean materialized state from verified
-complete snapshots and subsequent authoritative history. Replaying a log
-over existing standalone files could duplicate appends. Complete broker
-snapshots remain deferred to CP-18.
+Before enabling distributed messages and consumer offsets, reconcile
+the proposal size bound with broker payload limits, replicate deterministic
+routing inputs and timestamps, and verify offset assignment and clean
+replay on every replica. Fence authoritative data reads and test failure,
+capacity and uncertainty across leader changes.
 
 ## Command-line client
 
@@ -542,7 +552,7 @@ func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
 - **Check `client.ErrUncertain` first for Produce, CreateTopic and CommitOffset.** Before any
   bytes are written these operations can fail without changing broker state.
   Once any bytes are sent, a missing or invalid reply leaves the outcome
-  uncertain. Storage or internal failure replies also carry this marker
+  uncertain. Storage, consensus uncertainty or internal failure replies also carry this marker
   because writes or publication may already have occurred. A successful
   Produce acknowledges a synchronized standalone append. There is no automatic
   retry, reconnect, pooling, background polling or exactly-once guarantee.

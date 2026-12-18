@@ -94,6 +94,8 @@ func (m *TopicManager) applyLocked(cmd command.Command) (Result, error) {
 		return Result{Rejection: err}, nil
 	}
 	switch v := cmd.(type) {
+	case command.ReadFence:
+		return Result{}, nil
 	case command.CreateTopic:
 		if _, exists := m.topics[v.Name]; exists {
 			return Result{Rejection: ErrTopicExists}, nil

@@ -14,6 +14,7 @@ var fixtures = []struct {
 	cmd  Command
 	wire string
 }{
+	{ReadFence{}, "00010004"},
 	{CreateTopic{"a", 2}, "0001000101610002"},
 	{Produce{"a", AutoPartition, -2, nil, []byte{0, 255}}, "00010002fffffffffffffffe0161ffffffffffff0000000200ff"},
 	{Produce{"a", 0, math.MinInt64, []byte{}, []byte{}}, "000100028000000000000000016100000000000000000000"},
