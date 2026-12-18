@@ -19,12 +19,17 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
 
+// Called after Config.Validate has bounded both fields to uint32.
+func proposalCodec(c config.Config) command.Codec {
+	return command.Codec{MaxKeySize: uint32(c.MaxKeySize), MaxValueSize: uint32(c.MaxMessageSize)}
+}
+
 // Fixed field order and sorted voters. Local ID, paths, connection budgets,
 // frame limits and timeout settings do not affect the applied transition.
 func fingerprint(c config.Config, voters []config.Voter, purpose string) [32]byte {
 	h := sha256.New()
-	fmt.Fprintf(h, "FluxMQ/manifest/1\n%s\ncommand=%d\ntopics=%d\ntotal=%d\npartitions=%d\noffsets=%d\nkey=%d\nvalue=%d\nrecord=%d\nsegment=%d\nproposal=%d\n",
-		purpose, command.Version, c.MaxTopics, c.MaxTotalPartitions, broker.MaxPartitions, c.MaxOffsetEntries, c.MaxKeySize, c.MaxMessageSize, storage.RecordOverhead, c.SegmentSize, MaxProposalBytes)
+	fmt.Fprintf(h, "FluxMQ/manifest/2\n%s\ncommand=%d\ntopics=%d\ntotal=%d\npartitions=%d\noffsets=%d\nkey=%d\nvalue=%d\nrecord=%d\nsegment=%d\nproposal=%d\nretained=%d\naccounting=key-value-v1\n",
+		purpose, command.Version, c.MaxTopics, c.MaxTotalPartitions, broker.MaxPartitions, c.MaxOffsetEntries, c.MaxKeySize, c.MaxMessageSize, storage.RecordOverhead, c.SegmentSize, proposalCodec(c).MaxEncodedSize(), c.MaxRetainedBytes)
 	for _, v := range voters {
 		fmt.Fprintf(h, "%s=%s\n", v.ID, v.Address)
 	}
@@ -103,7 +108,7 @@ func safeRoot(path string) error {
 	}
 }
 
-func materialize(c config.Config, identity string, e broker.Executor) (*broker.TopicManager, error) {
+func materialize(c config.Config, identity string, e broker.DistributedExecutor) (*broker.TopicManager, error) {
 	dir := filepath.Join(c.DataDir, "materialized")
 	// The parent was validated and claimed by openNode. Check the child
 	// itself before ClaimDirectory can follow an existing link.

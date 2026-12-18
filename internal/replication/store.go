@@ -12,6 +12,7 @@ import (
 
 	"github.com/hashicorp/raft"
 	bolt "github.com/hashicorp/raft-boltdb/v2"
+	"github.com/pritishsharma2006/FluxMQ/internal/command"
 )
 
 var identityKey = []byte("FluxMQ/identity/v1")
@@ -21,6 +22,7 @@ var prefixKey = []byte("FluxMQ/has-prefix/v1")
 // entry. Extensions are reserved for a local checksum over logical log fields.
 type store struct {
 	*bolt.BoltStore
+	codec  command.Codec
 	config []byte
 }
 
@@ -43,7 +45,7 @@ func (s *store) check(l *raft.Log) error {
 			return errors.New("invalid initial voter configuration")
 		}
 	case l.Type == raft.LogCommand:
-		if _, err := decode(l.Data); err != nil {
+		if _, err := s.codec.Decode(l.Data); err != nil {
 			return err
 		}
 	case l.Type == raft.LogNoop && len(l.Data) == 0:
@@ -175,7 +177,7 @@ func (s *store) validate(identity string, peers raft.Configuration) error {
 	return nil
 }
 
-func openStore(root, identity string, fresh bool, peers raft.Configuration) (*store, error) {
+func openStore(root, identity string, fresh bool, peers raft.Configuration, codec command.Codec) (*store, error) {
 	dir := filepath.Join(root, "raft")
 	path := filepath.Join(dir, "raft.db")
 	if fresh {
@@ -209,7 +211,7 @@ func openStore(root, identity string, fresh bool, peers raft.Configuration) (*st
 	if err != nil {
 		return nil, fmt.Errorf("open consensus database: %w", err)
 	}
-	s := &store{db, raft.EncodeConfiguration(peers)}
+	s := &store{db, codec, raft.EncodeConfiguration(peers)}
 	if !fresh {
 		if err := s.validate(identity, peers); err != nil {
 			return nil, errors.Join(err, s.Close())

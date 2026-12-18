@@ -1,4 +1,4 @@
-// Package replication runs the Raft-backed metadata broker.
+// Package replication runs the Raft-backed broker.
 package replication
 
 import (
@@ -12,12 +12,9 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/command"
 )
 
-const MaxProposalBytes = 64 << 10
-
 var (
 	ErrSnapshots = errors.New("complete snapshots unavailable")
-	ErrSize      = errors.New("encoded proposal exceeds 64 KiB")
-	entryCodec   = command.Codec{MaxKeySize: MaxProposalBytes, MaxValueSize: MaxProposalBytes}
+	ErrSize      = errors.New("encoded proposal exceeds configured limit")
 )
 
 // Result associates a logical outcome with the exact committed entry.
@@ -32,6 +29,7 @@ type Result struct {
 
 type transition func(command.Command, *raft.Log, Result) (Result, error)
 type machine struct {
+	codec   command.Codec
 	apply   transition
 	mu      sync.Mutex
 	state   Result
@@ -39,8 +37,8 @@ type machine struct {
 	failed  chan struct{}
 }
 
-func newMachine(apply transition) *machine {
-	return &machine{apply: apply, failed: make(chan struct{})}
+func newMachine(codec command.Codec, apply transition) *machine {
+	return &machine{codec: codec, apply: apply, failed: make(chan struct{})}
 }
 
 func (f *machine) status() (Result, error) {
@@ -49,20 +47,13 @@ func (f *machine) status() (Result, error) {
 	return f.state, f.failure
 }
 
-func decode(data []byte) (command.Command, error) {
-	if len(data) > MaxProposalBytes {
-		return nil, ErrSize
-	}
-	return entryCodec.Decode(data)
-}
-
 func (f *machine) Apply(l *raft.Log) any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failure != nil {
 		return f.failure
 	}
-	cmd, err := decode(l.Data)
+	cmd, err := f.codec.Decode(l.Data)
 	if err == nil && (l.Type != raft.LogCommand || l.Index <= f.state.Index) {
 		err = errors.New("invalid application order or entry type")
 	}

@@ -24,6 +24,11 @@ type Executor interface {
 	Execute(context.Context, command.Command) (Result, error)
 }
 
+type DistributedExecutor interface {
+	Executor
+	Prepare(context.Context) error
+}
+
 type localExecutor struct {
 	machine *TopicManager
 	gate    chan struct{}
@@ -65,18 +70,32 @@ type failure struct{ err error }
 // Concurrent Fetch calls can discover corruption under a shared lock.
 // Preserve the first cause even if another partition fails simultaneously.
 func (m *TopicManager) stop(err error) error {
-	m.failed.CompareAndSwap(nil, &failure{fmt.Errorf("%w: %w", ErrStopped, err)})
+	if m.failed.CompareAndSwap(nil, &failure{fmt.Errorf("%w: %w", ErrStopped, err)}) && m.stopped != nil {
+		close(m.stopped)
+	}
 	return m.failed.Load().err
+}
+
+// Stopped also signals authoritative failures discovered by a fenced read.
+func (m *TopicManager) Stopped() <-chan struct{} { return m.stopped }
+func (m *TopicManager) Failure() error {
+	if f := m.failed.Load(); f != nil {
+		return f.err
+	}
+	return nil
+}
+
+func (m *TopicManager) RetainedBytes() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.retained
 }
 
 func (m *TopicManager) health() error {
 	if m.topics == nil {
 		return os.ErrClosed
 	}
-	if f := m.failed.Load(); f != nil {
-		return f.err
-	}
-	return nil
+	return m.Failure()
 }
 
 func (m *TopicManager) applyLocked(cmd command.Command) (Result, error) {
@@ -124,6 +143,11 @@ func (m *TopicManager) applyLocked(cmd command.Command) (Result, error) {
 		if int(id) >= len(t.parts) {
 			return Result{Rejection: ErrInvalidPartitionID}, nil
 		}
+		payload := uint64(len(v.Key)) + uint64(len(v.Value))
+		// A legacy standalone catalog may already exceed a lowered limit.
+		if m.retained > m.capacity || payload > m.capacity-m.retained {
+			return Result{Rejection: ErrResourceLimit}, nil
+		}
 		off, err := t.parts[id].Append(storage.Record{TimestampMS: v.TimestampMS, Key: v.Key, Value: v.Value})
 		if err == storage.ErrOffsetExhausted || err == storage.ErrRecordTooLarge {
 			return Result{Rejection: ErrResourceLimit}, nil
@@ -131,6 +155,7 @@ func (m *TopicManager) applyLocked(cmd command.Command) (Result, error) {
 		if err != nil {
 			return Result{}, m.stop(err)
 		}
+		m.retained += payload
 		return Result{Partition: id, Offset: off}, nil
 	case command.CommitOffset:
 		k := protocol.OffsetKey{Consumer: v.Consumer, Topic: v.Topic, Partition: v.Partition}

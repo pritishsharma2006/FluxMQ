@@ -18,10 +18,11 @@ import (
 )
 
 type logicalState struct {
-	Topics  []Topic
-	Ends    []uint64
-	Records [][]storage.Record
-	Offsets offsetMap
+	Retained uint64
+	Topics   []Topic
+	Ends     []uint64
+	Records  [][]storage.Record
+	Offsets  offsetMap
 }
 
 // Used only while the machine is quiescent.
@@ -29,7 +30,7 @@ func inspectState(t *testing.T, m *TopicManager) logicalState {
 	t.Helper()
 	topics, err := m.List()
 	must(t, err)
-	state := logicalState{Topics: topics, Offsets: maps.Clone(m.offsets.entries)}
+	state := logicalState{Retained: m.RetainedBytes(), Topics: topics, Offsets: maps.Clone(m.offsets.entries)}
 	for _, topic := range topics {
 		for id := range topic.PartitionCount {
 			p := partition(t, m, topic.Name, id)
@@ -116,6 +117,40 @@ func TestDeterministicApplication(t *testing.T) {
 		if !reflect.DeepEqual(inspectState(t, m), want) {
 			t.Fatal("reopened state differs")
 		}
+	}
+}
+
+func TestRetainedCapacity(t *testing.T) {
+	cfg := settings(t)
+	cfg.MaxRetainedBytes = 4
+	m := manager(t, cfg)
+	must(t, m.Create("a", 2))
+	appendAt := func(id uint16, key, value []byte, want Result) {
+		t.Helper()
+		got, err := m.Apply(command.Produce{Topic: "a", Partition: id, Key: key, Value: value})
+		must(t, err)
+		if got != want {
+			t.Fatal(got, want)
+		}
+	}
+	appendAt(0, []byte{0}, []byte{1, 2}, Result{})
+	appendAt(1, nil, []byte{1, 2}, Result{Rejection: ErrResourceLimit})
+	appendAt(1, []byte{}, []byte{255}, Result{Partition: 1})
+	appendAt(0, nil, nil, Result{Offset: 1})
+	before := inspectState(t, m)
+	must(t, m.Close())
+	cfg.MaxRetainedBytes = 3
+	m = manager(t, cfg)
+	appendAt(0, nil, []byte{1}, Result{Rejection: ErrResourceLimit})
+	if before.Retained != 4 || !reflect.DeepEqual(before, inspectState(t, m)) {
+		t.Fatal("legacy records changed")
+	}
+	must(t, m.Close())
+	cfg.MaxRetainedBytes = 5
+	m = manager(t, cfg)
+	appendAt(0, nil, []byte{1}, Result{Offset: 2})
+	if m.RetainedBytes() != 5 {
+		t.Fatal(m.RetainedBytes())
 	}
 }
 

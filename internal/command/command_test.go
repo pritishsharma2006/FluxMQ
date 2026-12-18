@@ -103,14 +103,19 @@ func FuzzDecodeCommand(f *testing.F) {
 		b, _ := hex.DecodeString(tc.wire)
 		f.Add(b)
 	}
-	c := Codec{64, 1024}
+	c := Codec{64 << 10, 1 << 20}
+	seed, err := c.Encode(Produce{Topic: "large", Value: make([]byte, 65537)})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(seed)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		cmd, err := c.Decode(b)
 		if err != nil {
 			return
 		}
 		out, err := c.Encode(cmd)
-		if err != nil || !bytes.Equal(out, b) {
+		if err != nil || !bytes.Equal(out, b) || len(out) != cap(out) || uint64(len(out)) > c.MaxEncodedSize() {
 			t.Fatal("noncanonical command", err)
 		}
 	})

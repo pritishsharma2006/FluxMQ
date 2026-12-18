@@ -17,6 +17,20 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
 )
 
+var entryCodec = command.Codec{MaxKeySize: 64 << 10, MaxValueSize: 1 << 20}
+
+// CP-15 tests submit raw encoded commands through the same admission path.
+func (n *Node) propose(ctx context.Context, data []byte) (Result, error) {
+	if uint64(len(data)) > n.fsm.codec.MaxEncodedSize() {
+		return Result{}, ErrSize
+	}
+	cmd, err := n.fsm.codec.Decode(data)
+	if err != nil {
+		return Result{}, err
+	}
+	return n.submit(ctx, cmd)
+}
+
 func verification(cmd command.Command, l *raft.Log, state Result) (Result, error) {
 	_, ok := cmd.(command.CreateTopic)
 	state.Rejected = !ok
@@ -24,7 +38,7 @@ func verification(cmd command.Command, l *raft.Log, state Result) (Result, error
 	state.Count++
 	return state, nil
 }
-func newVerifier() *machine { return newMachine(verification) }
+func newVerifier() *machine { return newMachine(entryCodec, verification) }
 func open(c config.Config, rc *raft.Config, out io.Writer) (*Node, error) {
 	return openNode(c, rc, out, verification)
 }
@@ -262,7 +276,7 @@ func TestPendingShutdown(t *testing.T) {
 	if _, err := n.propose(canceled, data); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := n.propose(t.Context(), make([]byte, MaxProposalBytes+1)); !errors.Is(err, ErrSize) {
+	if _, err := n.propose(t.Context(), make([]byte, entryCodec.MaxEncodedSize()+1)); !errors.Is(err, ErrSize) {
 		t.Fatal(err)
 	}
 	if _, err := n.propose(t.Context(), nil); !errors.Is(err, command.ErrInvalid) {

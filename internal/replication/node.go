@@ -7,19 +7,21 @@ import (
 	"io"
 	"math"
 	"net"
-	"slices"
+
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/pritishsharma2006/FluxMQ/internal/broker"
+	"github.com/pritishsharma2006/FluxMQ/internal/command"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
 	"github.com/pritishsharma2006/FluxMQ/internal/server"
 )
 
 const (
 	MaxPending      = 32
+	MaxPendingBytes = 64 << 20
 	proposalTimeout = 5 * time.Second
 )
 
@@ -30,25 +32,26 @@ var (
 
 // Node owns the client service, Raft runtime and one fresh materialization.
 type Node struct {
-	r         *raft.Raft
-	transport *raft.NetworkTransport
-	db        *store
-	fsm       *machine
-	manager   *broker.TopicManager
-	readyTerm atomic.Uint64
-	clients   *server.Server
-	served    chan struct{}
-	serveErr  error
-	done      chan struct{}
-	pending   chan struct{}
-	mu        sync.Mutex
-	stopping  chan struct{}
-	workers   sync.WaitGroup
-	once      sync.Once
-	closeErr  error
+	r            *raft.Raft
+	transport    *raft.NetworkTransport
+	db           *store
+	fsm          *machine
+	manager      *broker.TopicManager
+	readyTerm    atomic.Uint64
+	clients      *server.Server
+	served       chan struct{}
+	serveErr     error
+	done         chan struct{}
+	pending      chan struct{}
+	pendingBytes int
+	mu           sync.Mutex
+	stopping     chan struct{}
+	workers      sync.WaitGroup
+	once         sync.Once
+	closeErr     error
 }
 
-// Open starts a metadata-only node with a fresh committed-entry target.
+// Open starts a broker node with a fresh committed-entry target.
 func Open(cfg config.Config) (*Node, error) {
 	return openNode(cfg, raft.DefaultConfig(), nil, nil)
 }
@@ -69,12 +72,18 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	if err := safeRoot(cfg.DataDir); err != nil {
 		return nil, err
 	}
-	purpose := "metadata-v1"
+	codec := proposalCodec(cfg)
+	if codec.MaxEncodedSize() > MaxPendingBytes {
+		return nil, fmt.Errorf("%w: maximum command %d exceeds pending budget %d", ErrSize, codec.MaxEncodedSize(), MaxPendingBytes)
+	}
+	// Bound catch-up batches by the configured worst-case entry size.
+	rc.MaxAppendEntries = min(rc.MaxAppendEntries, max(1, (4<<20)/int(codec.MaxEncodedSize())))
+	purpose := "messaging-v1"
 	if testApply != nil {
 		purpose = "verification-v1"
 	}
 	compat := compatibility{digest: fingerprint(cfg, members, purpose)}
-	identity := fmt.Sprintf("raft-v2\n%s\n%x\n", cfg.BrokerID, compat.digest)
+	identity := fmt.Sprintf("raft-v3\n%s\n%x\n", cfg.BrokerID, compat.digest)
 	for i, v := range members {
 		compat.peers[i] = raft.ServerAddress(v.Address)
 		identity += v.ID + "=" + v.Address + "\n"
@@ -102,7 +111,7 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	if cfg.Bootstrap && !fresh {
 		return nil, errors.Join(raft.ErrCantBootstrap, listener.Close())
 	}
-	db, err := openStore(cfg.DataDir, identity, fresh, peers)
+	db, err := openStore(cfg.DataDir, identity, fresh, peers, codec)
 	if err != nil {
 		return nil, errors.Join(err, listener.Close())
 	}
@@ -113,9 +122,9 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 		if err != nil {
 			return nil, errors.Join(err, n.Close())
 		}
-		n.fsm = newMachine(metadataTransition(n.manager))
+		n.fsm = newMachine(codec, brokerTransition(n.manager))
 	} else {
-		n.fsm = newMachine(testApply)
+		n.fsm = newMachine(codec, testApply)
 	}
 	existing, err := raft.HasExistingState(db, db, noSnapshots{})
 	if err == nil && cfg.Bootstrap {
@@ -155,16 +164,13 @@ type outcome struct {
 
 // Apply's timeout bounds enqueue only. The slot remains charged after caller
 // cancellation until the actual future resolves.
-func (n *Node) propose(ctx context.Context, data []byte) (Result, error) {
+func (n *Node) submit(ctx context.Context, cmd command.Command) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	cmd, err := decode(data)
+	size, err := n.fsm.codec.EncodedSize(cmd)
 	if err != nil {
 		return Result{}, err
-	}
-	if n.manager != nil && !metadataCommand(cmd) {
-		return Result{}, ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, proposalTimeout)
 	defer cancel()
@@ -186,8 +192,13 @@ func (n *Node) propose(ctx context.Context, data []byte) (Result, error) {
 		n.mu.Unlock()
 		return Result{}, raft.ErrNotLeader
 	}
+	if size > MaxPendingBytes-n.pendingBytes {
+		n.mu.Unlock()
+		return Result{}, ErrBusy
+	}
 	select {
 	case n.pending <- struct{}{}:
+		n.pendingBytes += size
 	default:
 		n.mu.Unlock()
 		return Result{}, ErrBusy
@@ -195,11 +206,23 @@ func (n *Node) propose(ctx context.Context, data []byte) (Result, error) {
 	n.workers.Add(1)
 	n.mu.Unlock()
 
+	release := func() {
+		n.mu.Lock()
+		n.pendingBytes -= size
+		<-n.pending
+		n.mu.Unlock()
+		n.workers.Done()
+	}
+	// Encode synchronously while the caller still owns the request frame.
+	// Only this exact-size buffer crosses into the asynchronous worker.
+	input, err := n.fsm.codec.Encode(cmd)
+	if err != nil {
+		release()
+		return Result{}, err
+	}
 	reply := make(chan outcome, 1)
-	input := slices.Clone(data)
 	go func() {
-		defer n.workers.Done()
-		defer func() { <-n.pending }()
+		defer release()
 		if err := ctx.Err(); err != nil {
 			reply <- outcome{err: err}
 			return
@@ -284,6 +307,9 @@ func (n *Node) Close() error {
 		}
 		if n.fsm != nil && n.manager != nil {
 			_, failure := n.Status()
+			if failure == nil {
+				failure = n.manager.Failure()
+			}
 			n.closeErr = errors.Join(n.closeErr, failure)
 		}
 		if n.done != nil {

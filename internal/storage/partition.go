@@ -29,15 +29,16 @@ type partitionSegment struct {
 // Partition owns a dedicated directory and its segment handles exclusively.
 // Take the partition lock before any segment lock, never the reverse.
 type Partition struct {
-	mu            sync.Mutex
-	dir           string
-	codec         Codec
-	segmentSize   int64
-	indexInterval int64
-	segments      []partitionSegment // ascending bases, only the last is writable
-	next          uint64
-	failed        error
-	recovery      RecoveryReport
+	mu             sync.Mutex
+	dir            string
+	codec          Codec
+	segmentSize    int64
+	indexInterval  int64
+	segments       []partitionSegment // ascending bases, only the last is writable
+	next           uint64
+	recoveredBytes uint64
+	failed         error
+	recovery       RecoveryReport
 }
 
 func segmentName(base uint64) string {
@@ -126,6 +127,11 @@ func (p *Partition) loadSegment(entry os.DirEntry, last bool, openRepair recover
 		if p.next == math.MaxUint64 {
 			return ErrOffsetExhausted
 		}
+		payload := uint64(len(r.Key)) + uint64(len(r.Value))
+		if payload > math.MaxUint64-p.recoveredBytes {
+			return fmt.Errorf("%w: payload count overflow", ErrInvalidPartition)
+		}
+		p.recoveredBytes += payload
 		part.index.sample(r.Offset, pos, p.indexInterval)
 		p.next++
 		return nil
@@ -192,6 +198,9 @@ func (p *Partition) fail(err error) error {
 	p.failed = fmt.Errorf("%w: %w", ErrPartitionFailed, err)
 	return p.failed
 }
+
+// RecoveredBytes is the immutable sum of key and value lengths at open.
+func (p *Partition) RecoveredBytes() uint64 { return p.recoveredBytes }
 
 // NextOffset returns the exclusive end of the healthy log.
 func (p *Partition) NextOffset() (uint64, error) {

@@ -2,7 +2,8 @@
 
 FluxMQ defaults to a standalone Go message broker with persistent partition
 logs. Use the Go SDK or `fluxctl` to manage topics, produce and fetch messages,
-and save manual consumer offsets. Raft mode replicates topic metadata across three voters.
+and save manual consumer offsets. Raft mode replicates topics, messages
+and consumer offsets across three voters.
 
 ## Build and test
 
@@ -43,10 +44,11 @@ cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
 
-## Three-node Raft metadata mode (CP-16)
+## Three-node Raft mode (CP-17)
 
-Only **CreateTopic** and **ListTopics** are available, on the elected leader.
-Produce, Fetch, CommitOffset and GetCommittedOffset remain standalone-only.
+All six operations are available on the elected leader. Followers reject
+client requests even when their local partitions are caught up. Standalone
+mode serves the same API locally without a quorum.
 Use trusted loopback connections and dedicated, exclusively owned directories.
 Neither TCP service has authentication or TLS. Peer compatibility checks
 detect configuration mistakes and cannot defend against dishonest peers.
@@ -61,14 +63,17 @@ go build -o fluxctl.exe ./cmd/fluxctl
 ```
 
 In each of three terminals set the same membership, then run one node
-per terminal in the order shown. Use empty CP-16 roots. Old CP-15
-verification logs can contain topic-shaped test commands and are rejected.
+per terminal in the order shown. Use fresh CP-17 roots. CP-16 metadata
+directories are rejected without rewriting markers or consensus history.
+Their identity lacks the new payload accounting rules and command bounds.
+There is no in-place migration or rolling upgrade. Preserve the old cluster
+separately. CP-15 verification roots also remain incompatible.
 
 ```powershell
 $members = 'n0=127.0.0.1:8101,n1=127.0.0.1:8102,n2=127.0.0.1:8103'
-.\fluxmq.exe -mode raft -broker-id n1 -listen 127.0.0.1:7102 -raft-members $members -data-dir data/meta-n1
-.\fluxmq.exe -mode raft -broker-id n2 -listen 127.0.0.1:7103 -raft-members $members -data-dir data/meta-n2
-.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/meta-n0 -bootstrap
+.\fluxmq.exe -mode raft -broker-id n1 -listen 127.0.0.1:7102 -raft-members $members -data-dir data/raft17-n1
+.\fluxmq.exe -mode raft -broker-id n2 -listen 127.0.0.1:7103 -raft-members $members -data-dir data/raft17-n2
+.\fluxmq.exe -mode raft -broker-id n0 -listen 127.0.0.1:7101 -raft-members $members -data-dir data/raft17-n0 -bootstrap
 ```
 
 Only the lexicographically first voter can bootstrap, once. For **every
@@ -84,23 +89,44 @@ leader, point the CLI at its client port.
 ```powershell
 .\fluxctl.exe create-topic --addr 127.0.0.1:7101 --topic orders --partitions 2
 .\fluxctl.exe list-topics --addr 127.0.0.1:7101
+.\fluxctl.exe produce --addr 127.0.0.1:7101 --topic orders --partition 0 --value first
+.\fluxctl.exe fetch --addr 127.0.0.1:7101 --topic orders --partition 0 --offset 0
+# After processing the record at offset 0
+.\fluxctl.exe commit-offset --addr 127.0.0.1:7101 --consumer pay --topic orders --partition 0 --offset 1
+.\fluxctl.exe get-offset --addr 127.0.0.1:7101 --consumer pay --topic orders --partition 0
 ```
 
 ### Readiness, commitment and errors
 
 Opening the listener does not establish readiness. A healthy leader must
 apply a quorum-committed fence in its current term before admitting the
-first create. Each create then requires its own quorum commitment and
-local application. Healthy followers apply independently in log order.
-Duplicate names and capacity rejections are deterministic logical results.
+first mutation. CreateTopic, Produce and CommitOffset each require their
+own quorum commitment and successful local application. Healthy followers
+apply independently in log order. The leader reserves the Produce response
+and samples one timestamp before submission. Replicas select the partition
+and assign the next contiguous offset during application, synchronizing the
+record before success. Explicit partitions and automatic FNV-1a routing
+work as in standalone mode. Logical rejections consume no message offset.
 
-Every list submits a **new** v1 command (hex `00 01 00 04`). The fence
+CommitOffset persists the next offset for a consumer, topic and partition.
+Application validates the partition end at that point in log order. Explicit
+rewinds are allowed. A missing entry differs from a committed zero. Fetch
+does not commit. Process each record before committing its successor and
+resume from the saved position for at-least-once processing. A consumer
+failure between processing and commit can repeat work. Retrying an uncertain
+Produce can append a duplicate. There is no deduplication or exactly-once
+guarantee.
+
+ListTopics, Fetch and GetCommittedOffset each submit a **fresh** read fence
+(hex `00 01 00 04`). The fence
 changes no broker state. Ordered application proves that every preceding
 committed entry has finished locally. The node rechecks its leadership
-and term after application and copies a sorted catalog under the manager
-read lock. The read linearizes at the committed prefix represented by
-that copy, at least through the fence. Concurrent creates may appear if
-already applied. A leadership change detected at the recheck rejects the
+and term after application. It takes the manager read lock only after
+waiting for Raft and copies the catalog, partition records or offset.
+The read linearizes at the applied prefix observed under that lock, at
+least through the fence. A concurrent Produce can appear if applied before
+the copy. Fetch retains its eight storage slots, record count and byte limits,
+sparse lookup, cross-segment reads and explicit next offset. A leadership change detected at the recheck rejects the
 read. Later leadership loss need not cancel a valid reply in flight.
 The reply makes no claim about leadership or freshness at delivery.
 An isolated former leader cannot commit a fresh fence.
@@ -108,33 +134,65 @@ An isolated former leader cannot commit a fresh fence.
 | v1 status | Meaning |
 |---|---|
 | 11 | Not leader. Select the current leader manually. |
-| 12 | Distributed operation unavailable on all nodes. |
+| 12 | Reserved for unavailable operations. All six are enabled. |
 | 13 | Broker not ready, including failed readiness fences and full admission. |
-| 14 | Consensus outcome uncertain. Check the catalog before retrying. |
+| 14 | Consensus outcome uncertain. Inspect the affected state before retrying. |
 
 Statuses 11–13 reject a mutation before submission. A lost reply, leadership
 loss during replication or local failure after submission can leave it
 committed. The SDK flags uncertain mutations with `client.ErrUncertain`
 and fluxctl uses exit 3. Neither retries nor discovers leaders automatically.
-A node accepts at most 32 outstanding proposals of at most 64 KiB each.
+
+### Proposal and retained payload limits
+
+Each node admits up to 32 outstanding proposals and 64 MiB of aggregate
+application-owned encoded command buffers. Admission reserves the exact
+validated size before encoding. The maximum v1 command in bytes is
+`max(144, 87 + maxKeySize + maxMessageSize)`. This includes the maximum
+offset commit, a 64-byte topic and 23 fixed Produce bytes. The default
+is 1,114,199 bytes. Both uint32 limits are widened before addition. A
+Raft configuration requiring more than 64 MiB per command fails startup.
+Allow 91 + key + value bytes in the request frame for a 64-byte topic.
+TCP frame limits and the frame budget can independently limit clients.
 Each caller waits up to five seconds per proposal within its request deadline.
 Cancellation before submission prevents application. Once submitted, the
-slot remains occupied until the actual future resolves, even after timeout.
+slot and bytes remain reserved until the actual future resolves, even after
+timeout. Full admission returns status 13.
+
+HashiCorp Raft v1.8 suggests 512 KiB per entry. The default maximum
+exceeds that guidance. Commands stay whole. AppendEntries batches are
+limited by a 4 MiB target divided by maximum command size, rounded down
+with at least one entry and capped by the library setting. Larger commands
+increase serialization, network and disk latency and can delay heartbeats
+or cause elections on slow links. The 64 MiB admission budget excludes TCP
+frames, Raft queues and copies, transport, BoltDB, storage caches and Go
+runtime allocations. It does not cap process memory.
+
+Both modes default to `-max-retained-bytes 67108864` across all topics
+and partitions. Each accepted message costs `len(key) + len(value)`.
+Absent and present-empty keys both cost zero bytes and remain distinct.
+The ordered transition checks remaining capacity before appending and
+charges only a successful append. Status 9 rejects overflow. At exactly
+the limit an empty payload still fits. Standalone startup totals verified
+records during the existing scan. A catalog already over the limit remains
+readable and rejects further Produce operations until the limit is raised.
+No data is evicted. Record headers, indexes, empty messages and rejected
+Raft entries can all use disk beyond this logical budget.
 
 ### Compatibility and recovery
 
 The versioned SHA-256 manifest covers sorted voter IDs and addresses,
-metadata state-machine and command versions, maximum topics, total and
+messaging state-machine and command versions, maximum topics, total and
 per-topic partition limits, offset capacity, key and value limits, record
-overhead, segment size and proposal limit. Change the version for changes
-to logical semantics. There is no retained-data quota today. Local client
+overhead, segment size, proposal limit, retained byte capacity and
+`key-value-v1` accounting semantics. Local client
 ports, paths, frame sizes, connection budgets and deadlines can differ.
 Both peers exchange the digest and voter position before any Raft RPC.
 A mismatch prevents voting and replication across that connection. The
 root marker and Bolt identity also reject local configuration drift.
 
 ```text
-data/meta-n0/
+data/raft17-n0/
   fluxmq.mode                        node, manifest digest and membership
   raft/raft.db                       authoritative log, votes and stable state
   materialized/
@@ -142,19 +200,22 @@ data/meta-n0/
     run-<random>/                    fresh generation for each startup
       fluxmq.mode                    derived-v1
       topics/<name>/metadata.json
-      topics/<name>/partition-000000/
+      topics/<name>/partition-000000/  segment logs and sparse indexes
+      offsets/offsets.bin              consumer positions
 ```
 
 Keep standalone data separate. Avoid parent traversal and nesting roots.
 Do not link, share or modify live roots.
 Startup checks directory types and ownership, validates retained checksums
 and the initial membership, and opens a fresh empty generation. Only Raft
-delivers committed entries for reconstruction. A persisted conflicting
+delivers committed entries for reconstruction. Replay restores the same
+records, timestamps, offsets, segment layouts, sparse indexes, capacity
+charges and consumer positions in order. A persisted conflicting
 suffix can be replaced before application. Damaged or interrupted old
 generations are never replay targets. FluxMQ leaves them on disk for
 inspection and never recursively deletes a configured directory.
 
-A committed decode or storage failure latches the first cause, blocks
+A committed decode, append, offset persistence or authoritative read failure latches the first cause, blocks
 further application and signals a supervisor. It stops clients and disconnects Raft peers.
 The leader loses its lease, resolving outstanding uncommitted proposals.
 Committed proposals drain while the FSM is still running. The supervisor
@@ -165,8 +226,9 @@ No manager lock is held while waiting for Raft. Slow storage can delay
 both application and shutdown.
 
 Snapshots, restore and prefix compaction are disabled. Retain the entire
-history. Every list adds a log entry, full replay costs grow with history,
-and old generations consume disk. Monitor space and open handles.
+history. Each fenced read adds a log entry. Every voter keeps consensus logs,
+materialized partitions and old generations. Disk use and full replay costs
+grow with history. Monitor space and open handles.
 
 ## Deterministic application (CP-14)
 
@@ -244,13 +306,12 @@ Shutdown drains handlers before taking the manager lock to close partitions.
   Investigate and restart with verified storage. A failed derived index
   alone preserves acknowledged records and sequential fallback.
 
-### CP-17 integration requirements
+### CP-18 requirements
 
-Before enabling distributed messages and consumer offsets, reconcile
-the proposal size bound with broker payload limits, replicate deterministic
-routing inputs and timestamps, and verify offset assignment and clean
-replay on every replica. Fence authoritative data reads and test failure,
-capacity and uncertainty across leader changes.
+A complete snapshot must restore a consistent committed prefix covering
+topics, message data, offsets, timestamps, consumer positions and retained
+payload accounting. Verify restoration and replay of the remaining suffix
+before allowing any consensus prefix to be discarded.
 
 ## Command-line client
 
@@ -554,11 +615,11 @@ func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
   Once any bytes are sent, a missing or invalid reply leaves the outcome
   uncertain. Storage, consensus uncertainty or internal failure replies also carry this marker
   because writes or publication may already have occurred. A successful
-  Produce acknowledges a synchronized standalone append. There is no automatic
+  Produce acknowledges a synchronized append and, in Raft mode, quorum commitment. There is no automatic
   retry, reconnect, pooling, background polling or exactly-once guarantee.
   Dial a new client explicitly after a broken connection.
 
-## Standalone API v1
+## Broker API v1
 
 All numbers are big-endian and unsigned unless stated otherwise. Offsets
 below are byte positions relative to the beginning of the indicated object.

@@ -207,10 +207,18 @@ func EncodeProduce(p Produce) ([]byte, error) {
 		return nil, ErrFrameTooLarge
 	}
 	b := make([]byte, int(n))
+	return b, PutProduce(b, p)
+}
+
+// PutProduce writes into the caller's exact-size payload buffer.
+func PutProduce(b []byte, p Produce) error {
+	if !ValidTopicName(p.Topic) || uint64(len(p.Key)) >= math.MaxUint32 || uint64(len(p.Value)) > math.MaxUint32 || uint64(len(b)) != uint64(11+len(p.Topic))+uint64(len(p.Key))+uint64(len(p.Value)) {
+		return ErrPayload
+	}
 	rest := putName(b, p.Topic)
 	be.PutUint16(rest, p.Partition)
 	putPair(rest[2:], p.Key, p.Value)
-	return b, nil
+	return nil
 }
 
 func DecodeProduce(b []byte) (Produce, error) {

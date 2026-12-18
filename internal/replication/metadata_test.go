@@ -93,13 +93,13 @@ func TestMetadataCluster(t *testing.T) {
 	status(t, other.CreateTopic(ctx, "x", 1), client.StatusNotLeader)
 	_, err := other.ListTopics(ctx)
 	status(t, err, client.StatusNotLeader)
-	_, err = cli.Produce(ctx, "x", 0, nil, nil)
-	status(t, err, client.StatusDistributedUnavailable)
-	_, err = cli.Fetch(ctx, client.FetchRequest{Topic: "x", MaxRecords: 1, MaxBytes: 512})
-	status(t, err, client.StatusDistributedUnavailable)
-	status(t, cli.CommitOffset(ctx, "pay", "x", 0, 0), client.StatusDistributedUnavailable)
-	_, _, err = cli.GetCommittedOffset(ctx, "pay", "x", 0)
-	status(t, err, client.StatusDistributedUnavailable)
+	_, err = other.Produce(ctx, "x", 0, nil, nil)
+	status(t, err, client.StatusNotLeader)
+	_, err = other.Fetch(ctx, client.FetchRequest{Topic: "x", MaxRecords: 1, MaxBytes: 512})
+	status(t, err, client.StatusNotLeader)
+	status(t, other.CommitOffset(ctx, "pay", "x", 0, 0), client.StatusNotLeader)
+	_, _, err = other.GetCommittedOffset(ctx, "pay", "x", 0)
+	status(t, err, client.StatusNotLeader)
 
 	check(t, cli.CreateTopic(ctx, "orders", 2))
 	n := c.nodes[leader]
@@ -173,7 +173,7 @@ func TestMetadataCluster(t *testing.T) {
 	for i := before + 1; i <= minority.LastIndex(); i++ {
 		var l raft.Log
 		check(t, minority.db.GetLog(i, &l))
-		if cmd, _ := decode(l.Data); cmd == (command.CreateTopic{Name: "ghost", Partitions: 1}) {
+		if cmd, _ := entryCodec.Decode(l.Data); cmd == (command.CreateTopic{Name: "ghost", Partitions: 1}) {
 			ghost = i
 		}
 	}
@@ -195,7 +195,7 @@ func TestMetadataCluster(t *testing.T) {
 	check(t, err)
 	c.converge(t, state)
 	check(t, c.nodes[next].db.GetLog(ghost, &log))
-	if cmd, _ := decode(log.Data); cmd == (command.CreateTopic{Name: "ghost", Partitions: 1}) {
+	if cmd, _ := entryCodec.Decode(log.Data); cmd == (command.CreateTopic{Name: "ghost", Partitions: 1}) {
 		t.Fatal("conflicting suffix survived")
 	}
 	for i, node := range c.nodes {
@@ -280,7 +280,7 @@ func TestMaterializedOwnership(t *testing.T) {
 
 func TestPeerCompatibility(t *testing.T) {
 	c := cluster{cfg: configs(t)}
-	c.cfg[2].MaxOffsetEntries++
+	c.cfg[2].MaxRetainedBytes++
 	for i := range c.nodes {
 		c.boot(t, i)
 	}
@@ -300,7 +300,7 @@ func TestPeerCompatibility(t *testing.T) {
 	_, err = c.dial(t, 2).ListTopics(t.Context())
 	status(t, err, client.StatusNotLeader)
 	c.stop(t, 2)
-	c.cfg[2].MaxOffsetEntries--
+	c.cfg[2].MaxRetainedBytes--
 	if n, err := Open(c.cfg[2]); err == nil {
 		n.Close()
 		t.Fatal("changed persisted limits")
@@ -343,10 +343,11 @@ func TestProductionTransition(t *testing.T) {
 	var managers []*broker.TopicManager
 	for _, c := range cfg[:2] {
 		c.MaxTopics, c.MaxTotalPartitions = 2, 3
+		c.MaxRetainedBytes = 2
 		m, err := materialize(c, "test", &Node{})
 		check(t, err)
 		t.Cleanup(func() { check(t, m.Close()) })
-		machines = append(machines, newMachine(metadataTransition(m)))
+		machines = append(machines, newMachine(proposalCodec(c), brokerTransition(m)))
 		managers = append(managers, m)
 	}
 	for _, cmd := range []command.CreateTopic{{Name: "../", Partitions: 1}, {Name: "x"}, {Name: "x", Partitions: 65}} {
@@ -365,6 +366,9 @@ func TestProductionTransition(t *testing.T) {
 		{command.CreateTopic{Name: "b", Partitions: 3}, broker.ErrResourceLimit, 1},
 		{command.CreateTopic{Name: "b", Partitions: 1}, nil, 2},
 		{command.CreateTopic{Name: "c", Partitions: 1}, broker.ErrResourceLimit, 2},
+		{command.Produce{Topic: "a", TimestampMS: 42, Value: []byte{0, 255}}, nil, 2},
+		{command.CommitOffset{Consumer: "pay", Topic: "a", NextOffset: 1}, nil, 2},
+		{command.Produce{Topic: "b", Value: []byte{1}}, broker.ErrResourceLimit, 2},
 		{command.ReadFence{}, nil, 2},
 	} {
 		data, err := entryCodec.Encode(step.cmd)
@@ -385,14 +389,17 @@ func TestProductionTransition(t *testing.T) {
 		}
 	}
 	for i, f := range machines {
+		if managers[i].RetainedBytes() != 2 {
+			t.Fatal("divergent payload count")
+		}
 		bad := probe(t, "x")
 		if i == 0 {
 			bad[5] = '/'
 		} else {
 			bad[len(bad)-1] = 0
 		}
-		failure, ok := f.Apply(&raft.Log{Index: 8, Data: bad}).(error)
-		if !ok || !errors.Is(failure, command.ErrInvalid) || f.Apply(&raft.Log{Index: 9, Data: probe(t, "ok")}) != failure {
+		failure, ok := f.Apply(&raft.Log{Index: 11, Data: bad}).(error)
+		if !ok || !errors.Is(failure, command.ErrInvalid) || f.Apply(&raft.Log{Index: 12, Data: probe(t, "ok")}) != failure {
 			t.Fatal(failure)
 		}
 		select {

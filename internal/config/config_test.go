@@ -27,7 +27,7 @@ func TestDefaults(t *testing.T) {
 	want := Config{
 		Mode:     "standalone",
 		BrokerID: "broker-1", ListenAddr: "127.0.0.1:7101", DataDir: "data",
-		SegmentSize: 4194304, MaxMessageSize: 1048576, MaxKeySize: 65536,
+		MaxRetainedBytes: 64 << 20, SegmentSize: 4194304, MaxMessageSize: 1048576, MaxKeySize: 65536,
 		MaxRequestSize: 2097152, MaxResponseSize: 4194304, MaxConnections: 128,
 		MaxOffsetEntries: 4096, MaxTopics: 128, MaxTotalPartitions: 256,
 		FrameBudget: 64 << 20, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
@@ -39,7 +39,7 @@ func TestDefaults(t *testing.T) {
 
 func TestCustomConfig(t *testing.T) {
 	got, err := parse("-broker-id=node-2", "-listen=[::1]:7102", "-data-dir", `C:\FluxMQ Data\node-2`,
-		"-segment-size=8192", "-max-message-size=1024", "-max-key-size=128",
+		"-max-retained-bytes=99", "-segment-size=8192", "-max-message-size=1024", "-max-key-size=128",
 		"-max-request-size=2048", "-max-response-size=4096", "-max-connections=8",
 		"-frame-budget=8192", "-read-timeout=2s", "-write-timeout=1s", "-max-offset-entries=7", "-max-topics=2", "-max-total-partitions=3")
 	if err != nil {
@@ -48,7 +48,7 @@ func TestCustomConfig(t *testing.T) {
 	want := Config{
 		Mode:     "standalone",
 		BrokerID: "node-2", ListenAddr: "[::1]:7102", DataDir: `C:\FluxMQ Data\node-2`,
-		SegmentSize: 8192, MaxMessageSize: 1024, MaxKeySize: 128,
+		MaxRetainedBytes: 99, SegmentSize: 8192, MaxMessageSize: 1024, MaxKeySize: 128,
 		MaxRequestSize: 2048, MaxResponseSize: 4096, MaxConnections: 8,
 		MaxOffsetEntries: 7, MaxTopics: 2, MaxTotalPartitions: 3,
 		FrameBudget: 8192, ReadTimeout: 2 * time.Second, WriteTimeout: time.Second,
@@ -85,6 +85,7 @@ func TestInvalidConfig(t *testing.T) {
 		arg   string
 		field string
 	}{
+		{"-max-retained-bytes=0", "max-retained-bytes"},
 		{"-broker-id=", "broker-id"},
 		{"-broker-id=node 1", "broker-id"},
 		{"-data-dir=  ", "data-dir"},

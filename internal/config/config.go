@@ -18,6 +18,7 @@ type Config struct {
 	BrokerID                    string
 	ListenAddr                  string
 	DataDir                     string
+	MaxRetainedBytes            int64
 	SegmentSize                 int64
 	MaxMessageSize              int64
 	MaxKeySize                  int64
@@ -42,6 +43,7 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&c.BrokerID, "broker-id", "broker-1", "unique broker identifier")
 	fs.StringVar(&c.ListenAddr, "listen", "127.0.0.1:7101", "TCP address (IP or localhost and port)")
 	fs.StringVar(&c.DataDir, "data-dir", "data", "broker data directory")
+	fs.Int64Var(&c.MaxRetainedBytes, "max-retained-bytes", 64<<20, "logical retained key and value bytes across all topics")
 	fs.Int64Var(&c.SegmentSize, "segment-size", 4<<20, "log segment size in bytes")
 	fs.Int64Var(&c.MaxMessageSize, "max-message-size", 1<<20, "maximum message value in bytes")
 	fs.Int64Var(&c.MaxKeySize, "max-key-size", 64<<10, "maximum message key in bytes")
@@ -87,6 +89,9 @@ func (c Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("invalid mode %q", c.Mode)
+	}
+	if c.MaxRetainedBytes <= 0 {
+		return fmt.Errorf("max-retained-bytes must be positive")
 	}
 	if c.MaxConnections <= 0 {
 		return fmt.Errorf("max-connections must be positive")

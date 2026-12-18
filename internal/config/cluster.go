@@ -103,6 +103,15 @@ func ClaimDirectory(root, identity string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if strings.HasPrefix(identity, "raft-v3\n") && info.Mode().IsRegular() && info.Size() <= 4096 {
+			old, err := os.ReadFile(path)
+			if err != nil {
+				return false, err
+			}
+			if strings.HasPrefix(string(old), "raft-v2\n") {
+				return false, errors.New("CP-16 consensus directory incompatible with CP-17; use a fresh cluster root")
+			}
+		}
 		if !info.Mode().IsRegular() || info.Size() != int64(len(identity)) {
 			return false, errors.New("incompatible mode or node identity")
 		}

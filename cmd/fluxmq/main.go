@@ -41,7 +41,7 @@ func run(cfg config.Config) (result error) {
 		if err != nil {
 			return fmt.Errorf("start experimental Raft: %w", err)
 		}
-		log.Printf("Raft metadata node %s listening on %s, retained index %d", cfg.BrokerID, cfg.ListenAddr, node.LastIndex())
+		log.Printf("Raft broker %s listening on %s, retained index %d", cfg.BrokerID, cfg.ListenAddr, node.LastIndex())
 		select {
 		case <-ctx.Done():
 		case <-node.Done():

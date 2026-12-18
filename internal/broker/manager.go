@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,7 +34,9 @@ type managedTopic struct {
 // TopicManager requires exclusive ownership of its data directory. The lock
 // order is manager, partition, segment. A nil topics map means closed.
 type TopicManager struct {
-	distributed                   bool
+	prepare                       func(context.Context) error
+	retained, capacity            uint64
+	stopped                       chan struct{}
 	executor                      Executor
 	failed                        atomic.Pointer[failure]
 	publish                       func(string, string) error
@@ -66,7 +69,7 @@ func OpenTopicManager(cfg config.Config) (*TopicManager, error) {
 
 // OpenMaterialized creates a new catalog under a freshly claimed generation.
 // Existing derived state is never a replay target.
-func OpenMaterialized(cfg config.Config, executor Executor) (*TopicManager, error) {
+func OpenMaterialized(cfg config.Config, executor DistributedExecutor) (*TopicManager, error) {
 	if cfg.Mode != "raft" || executor == nil {
 		return nil, errors.New("distributed executor required")
 	}
@@ -83,7 +86,7 @@ func OpenMaterialized(cfg config.Config, executor Executor) (*TopicManager, erro
 	return openManager(cfg, executor)
 }
 
-func openManager(cfg config.Config, executor Executor) (*TopicManager, error) {
+func openManager(cfg config.Config, executor DistributedExecutor) (*TopicManager, error) {
 	root, err := filepath.Abs(filepath.Join(cfg.DataDir, "topics"))
 	if err != nil {
 		return nil, err
@@ -126,8 +129,9 @@ func openManager(cfg config.Config, executor Executor) (*TopicManager, error) {
 		catalog = append(catalog, t)
 	}
 	m := &TopicManager{
-		publish:            os.Rename,
-		root:               root,
+		publish:  os.Rename,
+		root:     root,
+		capacity: uint64(cfg.MaxRetainedBytes), stopped: make(chan struct{}),
 		segmentSize:        cfg.SegmentSize,
 		codec:              storage.Codec{MaxKeySize: uint32(cfg.MaxKeySize), MaxValueSize: uint32(cfg.MaxMessageSize)},
 		topics:             make(map[string]managedTopic),
@@ -148,11 +152,11 @@ func openManager(cfg config.Config, executor Executor) (*TopicManager, error) {
 		return nil, errors.Join(fmt.Errorf("open consumer offsets: %w", err), m.Close())
 	}
 	if executor == nil {
-		executor = &localExecutor{machine: m, gate: make(chan struct{}, 1)}
+		m.executor = &localExecutor{machine: m, gate: make(chan struct{}, 1)}
 	} else {
-		m.distributed = true
+		m.executor = executor
+		m.prepare = executor.Prepare
 	}
-	m.executor = executor
 	return m, nil
 }
 
@@ -175,6 +179,10 @@ func (m *TopicManager) load(t Topic) error {
 			return errors.Join(fmt.Errorf("open %s partition %d: %w", t.Name, id, err), closeParts(parts))
 		}
 		parts = append(parts, p)
+		if p.RecoveredBytes() > math.MaxUint64-m.retained {
+			return errors.Join(errors.New("retained payload count overflow"), closeParts(parts))
+		}
+		m.retained += p.RecoveredBytes()
 	}
 	m.topics[t.Name] = managedTopic{info: t, parts: parts}
 	return nil

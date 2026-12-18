@@ -59,9 +59,6 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 	if m.failed.Load() != nil {
 		return protocol.StatusStorageFailure, nil
 	}
-	if m.distributed && r.Operation != protocol.OpCreateTopic && r.Operation != protocol.OpListTopics {
-		return protocol.StatusDistributedUnavailable, nil
-	}
 	switch r.Operation {
 	case protocol.OpCommitOffset:
 		k, next, err := protocol.DecodeCommitOffset(r.Payload)
@@ -74,6 +71,9 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 		k, err := protocol.DecodeGetCommittedOffset(r.Payload)
 		if err != nil {
 			return protocol.StatusInvalidRequest, nil
+		}
+		if err := m.fence(ctx); err != nil {
+			return statusFor(err), nil
 		}
 		next, found, err := m.getCommittedOffset(k)
 		if err != nil {
@@ -98,10 +98,8 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 		if protocol.DecodeEmpty(r.Payload) != nil {
 			return protocol.StatusInvalidRequest, nil
 		}
-		if m.distributed {
-			if _, err := m.submit(ctx, command.ReadFence{}); err != nil {
-				return statusFor(err), nil
-			}
+		if err := m.fence(ctx); err != nil {
+			return statusFor(err), nil
 		}
 		topics, err := m.List()
 		if err != nil {
@@ -132,6 +130,14 @@ func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate 
 	}
 }
 
+func (m *TopicManager) fence(ctx context.Context) error {
+	if m.prepare == nil {
+		return nil
+	}
+	_, err := m.submit(ctx, command.ReadFence{})
+	return err
+}
+
 func (m *TopicManager) produce(ctx context.Context, b []byte, allocate func(int) ([]byte, error)) (protocol.Status, error) {
 	p, err := protocol.DecodeProduce(b)
 	if err != nil {
@@ -139,6 +145,11 @@ func (m *TopicManager) produce(ctx context.Context, b []byte, allocate func(int)
 	}
 	if int64(len(p.Key)) > int64(m.codec.MaxKeySize) || int64(len(p.Value)) > int64(m.codec.MaxValueSize) || m.maxResponse < protocol.ResponseHeaderSize+protocol.ProduceResultSize {
 		return protocol.StatusResourceLimit, nil
+	}
+	if m.prepare != nil {
+		if err := m.prepare(ctx); err != nil {
+			return statusFor(err), nil
+		}
 	}
 	// No known response allocation failure can occur after the durable append.
 	out, err := allocate(protocol.ProduceResultSize)
@@ -159,6 +170,9 @@ func (m *TopicManager) fetch(ctx context.Context, b []byte, allocate func(int) (
 	f, err := protocol.DecodeFetch(b)
 	if err != nil {
 		return protocol.StatusInvalidRequest, nil
+	}
+	if err := m.fence(ctx); err != nil {
+		return statusFor(err), nil
 	}
 	room := min(int64(f.MaxBytes), m.maxResponse, int64(math.MaxInt)) - protocol.ResponseHeaderSize - protocol.FetchHeaderSize
 	if room < 0 {

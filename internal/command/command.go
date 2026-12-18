@@ -92,15 +92,40 @@ func (c Codec) Validate(cmd Command) error {
 	return nil
 }
 
+// MaxEncodedSize includes the largest v1 offset commit (144 bytes).
+// Widen both uint32 limits before addition, including on 32-bit hosts.
+func (c Codec) MaxEncodedSize() uint64 {
+	return max(144, 87+uint64(c.MaxKeySize)+uint64(c.MaxValueSize))
+}
+
+// EncodedSize validates before admission or allocation.
+func (c Codec) EncodedSize(cmd Command) (int, error) {
+	if err := c.Validate(cmd); err != nil {
+		return 0, err
+	}
+	switch v := cmd.(type) {
+	case ReadFence:
+		return 4, nil
+	case CreateTopic:
+		return 7 + len(v.Name), nil
+	case CommitOffset:
+		return 16 + len(v.Consumer) + len(v.Topic), nil
+	case Produce:
+		return 23 + len(v.Topic) + len(v.Key) + len(v.Value), nil
+	default:
+		return 0, ErrType
+	}
+}
+
 // Encode returns an independent canonical byte slice.
 func (c Codec) Encode(cmd Command) ([]byte, error) {
-	if err := c.Validate(cmd); err != nil {
+	n, err := c.EncodedSize(cmd)
+	if err != nil {
 		return nil, err
 	}
 	be := binary.BigEndian
-	header := be.AppendUint16(nil, Version)
+	header := be.AppendUint16(make([]byte, 0, n), Version)
 	var payload []byte
-	var err error
 	switch v := cmd.(type) {
 	case ReadFence:
 		return be.AppendUint16(header, readFence), nil
@@ -110,7 +135,12 @@ func (c Codec) Encode(cmd Command) ([]byte, error) {
 	case Produce:
 		header = be.AppendUint16(header, produce)
 		header = be.AppendUint64(header, uint64(v.TimestampMS))
-		payload, err = protocol.EncodeProduce(protocol.Produce{Topic: v.Topic, Partition: v.Partition, Key: v.Key, Value: v.Value})
+		b := header[:n]
+		err = protocol.PutProduce(b[len(header):], protocol.Produce{Topic: v.Topic, Partition: v.Partition, Key: v.Key, Value: v.Value})
+		if err != nil {
+			return nil, err
+		}
+		return b, nil
 	case CommitOffset:
 		header = be.AppendUint16(header, commitOffset)
 		payload, err = protocol.EncodeCommitOffset(protocol.OffsetKey{Consumer: v.Consumer, Topic: v.Topic, Partition: v.Partition}, v.NextOffset)
@@ -125,6 +155,9 @@ func (c Codec) Encode(cmd Command) ([]byte, error) {
 // Their capacities are limited to their lengths. Retain the input unchanged
 // through application, or clone it before decoding.
 func (c Codec) Decode(b []byte) (Command, error) {
+	if uint64(len(b)) > c.MaxEncodedSize() {
+		return nil, ErrTooLarge
+	}
 	if len(b) < 4 {
 		return nil, ErrInvalid
 	}
