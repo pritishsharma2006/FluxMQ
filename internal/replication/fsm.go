@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 	"github.com/pritishsharma2006/FluxMQ/internal/broker"
@@ -13,7 +14,7 @@ import (
 )
 
 var (
-	ErrSnapshots = errors.New("complete snapshots unavailable")
+	ErrSnapshots = errors.New("production snapshot activation disabled")
 	ErrSize      = errors.New("encoded proposal exceeds configured limit")
 )
 
@@ -29,12 +30,16 @@ type Result struct {
 
 type transition func(command.Command, *raft.Log, Result) (Result, error)
 type machine struct {
-	codec   command.Codec
-	apply   transition
-	mu      sync.Mutex
-	state   Result
-	failure error
-	failed  chan struct{}
+	source    *broker.TopicManager
+	manifest  [32]byte
+	capturing *atomic.Bool
+	through   uint64 // Raft metadata boundary after an isolated restore
+	codec     command.Codec
+	apply     transition
+	mu        sync.Mutex
+	state     Result
+	failure   error
+	failed    chan struct{}
 }
 
 func newMachine(codec command.Codec, apply transition) *machine {
@@ -54,7 +59,7 @@ func (f *machine) Apply(l *raft.Log) any {
 		return f.failure
 	}
 	cmd, err := f.codec.Decode(l.Data)
-	if err == nil && (l.Type != raft.LogCommand || l.Index <= f.state.Index) {
+	if err == nil && (l.Type != raft.LogCommand || l.Index <= max(f.state.Index, f.through)) {
 		err = errors.New("invalid application order or entry type")
 	}
 	var result Result
@@ -71,6 +76,8 @@ func (f *machine) Apply(l *raft.Log) any {
 	return f.state
 }
 
+// Keep both callbacks closed. Raft can compact after a manual snapshot
+// even when the automatic snapshot threshold is unreachable.
 func (*machine) Snapshot() (raft.FSMSnapshot, error) { return nil, ErrSnapshots }
 func (*machine) Restore(r io.ReadCloser) error       { return errors.Join(ErrSnapshots, r.Close()) }
 

@@ -118,6 +118,13 @@ func (c Codec) Decode(src []byte) (Record, int, error) {
 	return r, n, nil
 }
 
+// RecordSize validates a complete fixed header before a streaming reader
+// allocates the payload. Decode must still verify the full record CRC.
+func (c Codec) RecordSize(header []byte) (int, error) {
+	n, _, err := c.decodeHeader(header)
+	return n, err
+}
+
 // decodeHeader checks framing and limits without requiring the payload.
 // The returned key length retains the absent-key sentinel.
 func (c Codec) decodeHeader(src []byte) (int, uint32, error) {

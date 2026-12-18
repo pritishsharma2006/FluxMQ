@@ -122,7 +122,7 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 		if err != nil {
 			return nil, errors.Join(err, n.Close())
 		}
-		n.fsm = newMachine(codec, brokerTransition(n.manager))
+		n.fsm = newBrokerMachine(codec, compat.digest, n.manager)
 	} else {
 		n.fsm = newMachine(codec, testApply)
 	}

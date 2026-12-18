@@ -225,7 +225,8 @@ consensus store. No replica can undo a committed create on other nodes.
 No manager lock is held while waiting for Raft. Slow storage can delay
 both application and shutdown.
 
-Snapshots, restore and prefix compaction are disabled. Retain the entire
+Production Raft snapshot activation, installation and prefix compaction
+remain disabled. Retain the entire
 history. Each fenced read adds a log entry. Every voter keeps consensus logs,
 materialized partitions and old generations. Disk use and full replay costs
 grow with history. Monitor space and open handles.
@@ -306,12 +307,19 @@ Shutdown drains handlers before taking the manager lock to close partitions.
   Investigate and restart with verified storage. A failed derived index
   alone preserves acknowledged records and sequential fallback.
 
-### CP-18 requirements
+### Complete state snapshots (CP-18)
 
-A complete snapshot must restore a consistent committed prefix covering
-topics, message data, offsets, timestamps, consumer positions and retained
-payload accounting. Verify restoration and replay of the remaining suffix
-before allowing any consensus prefix to be discarded.
+The internal [FMQS v1 snapshot implementation](SNAPSHOTS.md) captures
+the complete applied state, including binary records and consumer positions.
+It streams an immutable staged file into a Raft snapshot sink and validates
+restoration in an isolated generation. SHA-256 covers the entire logical
+image. The image ceiling is 128 MiB, separate from the payload capacity.
+
+Production nodes still restart by replaying committed history. Manual Raft
+snapshots, automatic snapshots, InstallSnapshot and live manager replacement
+remain gated. CP-17 data directories and compatibility identities are unchanged.
+CP-19 must verify durable snapshot selection, metadata binding, safe live
+publication and recovery before enabling any log compaction.
 
 ## Command-line client
 
@@ -449,7 +457,7 @@ that many u16 byte lengths each followed by a v1 CommitOffset payload
 bytes, topic bytes and numeric partition. A final u32 CRC32C (Castagnoli)
 covers every preceding byte. The bound is 12 + 142 × configured entries.
 The same tuple and next offset can form a deterministic replicated command,
-and a complete future broker snapshot must include this map.
+and FMQS v1 embeds this complete map.
 
 The manager checks the partition end under the application write lock.
 A commit exclusively creates a sibling `offsets.bin.tmp`, writes,
