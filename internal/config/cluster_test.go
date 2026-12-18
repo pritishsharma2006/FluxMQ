@@ -24,6 +24,11 @@ func TestRaftFlags(t *testing.T) {
 			t.Fatal(args)
 		}
 	}
+	for _, bad := range []string{"-trailing-logs=0", "-trailing-logs=8192", "-snapshot-threshold=1", "-snapshot-threshold=1073741825", "-snapshot-interval=999ms", "-snapshot-interval=25h"} {
+		if _, err := parse("-mode=raft", "-broker-id=a", "-raft-members="+members, bad); err == nil {
+			t.Fatal(bad)
+		}
+	}
 	for _, invalid := range []string{
 		"", "a=127.0.0.1:9001,b=127.0.0.1:9002", members + ",d=127.0.0.1:9004",
 		"a=127.0.0.1:9001,a=127.0.0.1:9002,b=127.0.0.1:9003",

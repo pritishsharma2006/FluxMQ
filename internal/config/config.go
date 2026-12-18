@@ -13,24 +13,26 @@ import (
 )
 
 type Config struct {
-	Mode, RaftBind, RaftMembers string
-	Bootstrap                   bool
-	BrokerID                    string
-	ListenAddr                  string
-	DataDir                     string
-	MaxRetainedBytes            int64
-	SegmentSize                 int64
-	MaxMessageSize              int64
-	MaxKeySize                  int64
-	MaxRequestSize              int64
-	MaxResponseSize             int64
-	MaxConnections              int
-	MaxTopics                   int
-	MaxOffsetEntries            int
-	MaxTotalPartitions          int
-	FrameBudget                 int64
-	ReadTimeout                 time.Duration
-	WriteTimeout                time.Duration
+	Mode, RaftBind, RaftMembers     string
+	Bootstrap                       bool
+	SnapshotThreshold, TrailingLogs uint64
+	SnapshotInterval                time.Duration
+	BrokerID                        string
+	ListenAddr                      string
+	DataDir                         string
+	MaxRetainedBytes                int64
+	SegmentSize                     int64
+	MaxMessageSize                  int64
+	MaxKeySize                      int64
+	MaxRequestSize                  int64
+	MaxResponseSize                 int64
+	MaxConnections                  int
+	MaxTopics                       int
+	MaxOffsetEntries                int
+	MaxTotalPartitions              int
+	FrameBudget                     int64
+	ReadTimeout                     time.Duration
+	WriteTimeout                    time.Duration
 }
 
 // RegisterFlags binds settings to fs. Call Validate after parsing.
@@ -39,6 +41,9 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&c.Mode, "mode", "standalone", "standalone or experimental raft")
 	fs.StringVar(&c.RaftMembers, "raft-members", "", "three comma-separated id=IP:port voters")
 	fs.StringVar(&c.RaftBind, "raft-bind", "", "Raft address (defaults to local voter address)")
+	fs.Uint64Var(&c.SnapshotThreshold, "snapshot-threshold", 8192, "Raft log entries between snapshot checks")
+	fs.Uint64Var(&c.TrailingLogs, "trailing-logs", 256, "recent log entries retained after local snapshot")
+	fs.DurationVar(&c.SnapshotInterval, "snapshot-interval", 2*time.Minute, "minimum Raft snapshot check interval")
 	fs.BoolVar(&c.Bootstrap, "bootstrap", false, "initialize a fresh cluster on the lowest voter ID")
 	fs.StringVar(&c.BrokerID, "broker-id", "broker-1", "unique broker identifier")
 	fs.StringVar(&c.ListenAddr, "listen", "127.0.0.1:7101", "TCP address (IP or localhost and port)")
@@ -84,6 +89,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("Raft flags require -mode raft")
 		}
 	case "raft":
+		if c.SnapshotThreshold < 2 || c.SnapshotThreshold > 1<<30 || c.TrailingLogs < 1 || c.TrailingLogs >= c.SnapshotThreshold || c.SnapshotInterval < time.Second || c.SnapshotInterval > 24*time.Hour {
+			return fmt.Errorf("require 1 <= trailing-logs < snapshot-threshold <= 1073741824 and snapshot-interval between 1s and 24h")
+		}
 		if _, err := c.Voters(); err != nil {
 			return err
 		}

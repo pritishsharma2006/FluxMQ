@@ -36,7 +36,7 @@ func committedFence(t *testing.T, n *Node, after uint64) uint64 {
 	check(t, err)
 	var l raft.Log
 	check(t, n.db.GetLog(state.Index, &l))
-	if state.Index <= after || state.Index > n.r.CommitIndex() || !bytes.Equal(l.Data, []byte{0, 1, 0, 4}) {
+	if state.Index <= after || state.Index > n.raft().CommitIndex() || !bytes.Equal(l.Data, []byte{0, 1, 0, 4}) {
 		t.Fatal("missing fresh committed fence")
 	}
 	return state.Index

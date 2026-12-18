@@ -15,6 +15,8 @@ import (
 
 type Voter struct{ ID, Address string }
 
+var snapshotName = regexp.MustCompile(`^([a-f0-9]{64}\.snap|stage-[0-9]+)$`)
+
 var nodeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // Voters returns a canonical configuration independent of flag order.
@@ -89,6 +91,10 @@ func ClaimDirectory(root, identity string) (bool, error) {
 		if identity == "standalone" {
 			if strings.EqualFold(e.Name(), "raft") || strings.EqualFold(e.Name(), "raft.db") {
 				return false, errors.New("consensus data in standalone directory")
+			}
+		} else if strings.HasPrefix(identity, "snapshots-v1\n") {
+			if !snapshotName.MatchString(e.Name()) || !e.Type().IsRegular() {
+				return false, fmt.Errorf("unexpected snapshot entry %q", e.Name())
 			}
 		} else if strings.HasPrefix(identity, "materialized-v1\n") {
 			if !strings.HasPrefix(e.Name(), "run-") || !e.IsDir() || e.Type()&os.ModeSymlink != 0 {

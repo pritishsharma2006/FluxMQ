@@ -126,7 +126,7 @@ func (c *cluster) leader(t *testing.T) int {
 	until(t, "converged leader", func() bool {
 		leader = -1
 		for i, n := range c.nodes {
-			if n != nil && n.r.State() == raft.Leader {
+			if n != nil && n.raft().State() == raft.Leader {
 				if leader != -1 {
 					return false
 				}
@@ -187,7 +187,7 @@ func TestTCPCluster(t *testing.T) {
 		got, err := n.propose(t.Context(), data)
 		check(t, err)
 		want := expected.Apply(&raft.Log{Index: got.Index, Type: raft.LogCommand, Data: data})
-		if got != want || n.r.CommitIndex() < got.Index {
+		if got != want || n.raft().CommitIndex() < got.Index {
 			t.Fatal(got, want)
 		}
 		c.converge(t, got)
@@ -204,7 +204,7 @@ func TestTCPCluster(t *testing.T) {
 	}
 	n := c.nodes[leader]
 	// Raft formats the FSM error into a new snapshot error without wrapping.
-	if err := n.r.Snapshot().Error(); err == nil || !strings.Contains(err.Error(), ErrSnapshots.Error()) {
+	if err := n.raft().Snapshot().Error(); err == nil || !strings.Contains(err.Error(), ErrSnapshots.Error()) {
 		t.Fatal(err)
 	}
 	i, err := n.db.FirstIndex()
@@ -232,7 +232,7 @@ func TestTCPCluster(t *testing.T) {
 		t.Fatalf("minority: %v", err)
 	}
 	t.Logf("minority result: %v", err)
-	until(t, "former leader step-down", func() bool { return minority.r.State() != raft.Leader })
+	until(t, "former leader step-down", func() bool { return minority.raft().State() != raft.Leader })
 	if got, _ := minority.Status(); got != third {
 		t.Fatal("minority applied without quorum")
 	}
@@ -248,13 +248,13 @@ func TestTCPCluster(t *testing.T) {
 	c.converge(t, fourth)
 	var terms [3]uint64
 	for i, n := range c.nodes {
-		terms[i] = n.r.CurrentTerm()
+		terms[i] = n.raft().CurrentTerm()
 		c.stop(t, i)
 	}
 	for i := range c.nodes {
 		c.restart(t, i)
 		n := c.nodes[i]
-		if n.LastIndex() < fourth.Index || n.r.CurrentTerm() < terms[i] {
+		if n.LastIndex() < fourth.Index || n.raft().CurrentTerm() < terms[i] {
 			t.Fatal("persistent log or term lost")
 		}
 	}

@@ -32,7 +32,7 @@ var (
 
 // Node owns the client service, Raft runtime and one fresh materialization.
 type Node struct {
-	r            *raft.Raft
+	rc           *raft.Config
 	transport    *raft.NetworkTransport
 	db           *store
 	fsm          *machine
@@ -95,6 +95,9 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	}
 	rc.LocalID = raft.ServerID(cfg.BrokerID)
 	rc.SnapshotThreshold = math.MaxUint64
+	if testApply == nil {
+		rc.SnapshotThreshold, rc.TrailingLogs, rc.SnapshotInterval = cfg.SnapshotThreshold, cfg.TrailingLogs, cfg.SnapshotInterval
+	}
 	rc.LogLevel = "INFO"
 	rc.LogOutput = output
 	if err := raft.ValidateConfig(rc); err != nil {
@@ -111,12 +114,12 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	if cfg.Bootstrap && !fresh {
 		return nil, errors.Join(raft.ErrCantBootstrap, listener.Close())
 	}
-	db, err := openStore(cfg.DataDir, identity, fresh, peers, codec)
+	db, err := openStore(cfg, identity, fresh, peers, codec, compat.digest, testApply == nil)
 	if err != nil {
 		return nil, errors.Join(err, listener.Close())
 	}
 	trans := raft.NewNetworkTransport(&streams{Listener: listener, compatibility: compat, active: make(map[*peerConn]struct{})}, 3, 2*time.Second, output)
-	n := &Node{transport: trans, db: db, done: make(chan struct{}), pending: make(chan struct{}, MaxPending), stopping: make(chan struct{})}
+	n := &Node{rc: rc, transport: trans, db: db, done: make(chan struct{}), pending: make(chan struct{}, MaxPending), stopping: make(chan struct{})}
 	if testApply == nil {
 		n.manager, err = materialize(cfg, identity, n)
 		if err != nil {
@@ -126,12 +129,20 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	} else {
 		n.fsm = newMachine(codec, testApply)
 	}
-	existing, err := raft.HasExistingState(db, db, noSnapshots{})
+	var snapshots raft.SnapshotStore = noSnapshots{}
+	var fsm raft.FSM = n.fsm
+	if db.images != nil {
+		db.images.fsm = n.fsm
+		db.images.node = n
+		snapshots = db.images
+		fsm = &liveFSM{n.fsm, n, db.images}
+	}
+	existing, err := raft.HasExistingState(db, db, snapshots)
 	if err == nil && cfg.Bootstrap {
 		if existing {
 			err = raft.ErrCantBootstrap
 		} else {
-			err = raft.BootstrapCluster(rc, db, db, noSnapshots{}, trans, peers)
+			err = raft.BootstrapCluster(rc, db, db, snapshots, trans, peers)
 		}
 	}
 	// Publish identity last. Interrupted initialization fails closed on reopen.
@@ -139,7 +150,7 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 		err = db.Set(identityKey, []byte(identity))
 	}
 	if err == nil {
-		n.r, err = raft.NewRaft(rc, n.fsm, db, db, noSnapshots{}, trans)
+		err = n.startRaft(fsm, snapshots)
 	}
 	if err != nil {
 		return nil, errors.Join(err, n.Close())
@@ -152,10 +163,27 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	return n, nil
 }
 
+// The node owns the network transport across runtime replacement.
+// Preserve pre-vote, but do not let a shutdown future close the listener.
+type nodeTransport struct {
+	raft.Transport
+	raft.WithPreVote
+}
+
+func (n *Node) startRaft(fsm raft.FSM, snapshots raft.SnapshotStore) error {
+	r, err := raft.NewRaft(n.rc, fsm, n.db, n.db, snapshots, nodeTransport{n.transport, n.transport})
+	if err == nil {
+		n.db.runtime.Store(r)
+	}
+	return err
+}
+
+func (n *Node) raft() *raft.Raft { return n.db.runtime.Load() }
+
 func (n *Node) Failed() <-chan struct{} { return n.fsm.failed }
 func (n *Node) Status() (Result, error) { return n.fsm.status() }
-func (n *Node) Leader() string          { _, id := n.r.LeaderWithID(); return string(id) }
-func (n *Node) LastIndex() uint64       { return n.r.LastIndex() }
+func (n *Node) Leader() string          { _, id := n.raft().LeaderWithID(); return string(id) }
+func (n *Node) LastIndex() uint64       { return n.raft().LastIndex() }
 
 type outcome struct {
 	result Result
@@ -188,7 +216,8 @@ func (n *Node) submit(ctx context.Context, cmd command.Command) (Result, error) 
 		return Result{}, err
 	default:
 	}
-	if n.r.State() != raft.Leader {
+	runtime := n.raft()
+	if runtime.State() != raft.Leader {
 		n.mu.Unlock()
 		return Result{}, raft.ErrNotLeader
 	}
@@ -233,7 +262,7 @@ func (n *Node) submit(ctx context.Context, cmd command.Command) (Result, error) 
 			reply <- outcome{err: context.DeadlineExceeded}
 			return
 		}
-		future := n.r.Apply(input, wait)
+		future := runtime.Apply(input, wait)
 		if err := future.Error(); err != nil {
 			if !errors.Is(err, raft.ErrNotLeader) && !errors.Is(err, raft.ErrEnqueueTimeout) {
 				err = errors.Join(ErrUncertain, err)
@@ -296,8 +325,8 @@ func (n *Node) Close() error {
 			n.transport.CloseStreams()
 		}
 		n.workers.Wait()
-		if n.r != nil {
-			n.closeErr = errors.Join(n.closeErr, n.r.Shutdown().Error())
+		if n.db != nil && n.raft() != nil {
+			n.closeErr = errors.Join(n.closeErr, n.raft().Shutdown().Error())
 		}
 		if n.db != nil {
 			n.closeErr = errors.Join(n.closeErr, n.db.Close())

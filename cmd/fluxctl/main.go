@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/pritishsharma2006/FluxMQ/client"
@@ -38,7 +39,12 @@ func run(ctx context.Context, args []string, out, diag io.Writer) int {
 	}
 	// Dial validates the SDK configuration before touching the network.
 	// The SDK bounds both phases with their own context deadlines.
-	c, err := client.Dial(ctx, o.cfg)
+	var c *client.Client
+	if strings.Contains(o.cfg.Address, ",") {
+		c, err = client.NewFailover(o.cfg, strings.Split(o.cfg.Address, ",")...)
+	} else {
+		c, err = client.Dial(ctx, o.cfg)
+	}
 	if err != nil {
 		return failure(diag, err)
 	}

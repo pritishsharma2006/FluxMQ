@@ -1,6 +1,5 @@
-// Package client provides a synchronous standalone FluxMQ client. A Client
-// serializes complete exchanges and never reconnects or retries. Use separate
-// clients for independent connections. The transport is unauthenticated TCP.
+// Package client provides single-address and bounded failover clients.
+// The transport is unauthenticated TCP.
 package client
 
 import (
@@ -65,6 +64,7 @@ func (cfg Config) validate() error {
 type Client struct {
 	cfg      Config
 	conn     net.Conn
+	pool     *failover
 	gate     chan struct{}
 	closed   chan struct{}
 	once     sync.Once
@@ -95,7 +95,14 @@ func newClient(cfg Config, conn net.Conn) *Client {
 
 // Close is idempotent. It interrupts active I/O without waiting for the gate.
 func (c *Client) Close() error {
-	c.once.Do(func() { close(c.closed); c.closeErr = c.conn.Close() })
+	c.once.Do(func() {
+		close(c.closed)
+		if c.pool != nil {
+			c.closeErr = c.pool.close()
+		} else {
+			c.closeErr = c.conn.Close()
+		}
+	})
 	return c.closeErr
 }
 
@@ -128,6 +135,9 @@ func (c *Client) exchange(ctx context.Context, op protocol.Operation, limit int6
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if c.pool != nil {
+		return c.pool.exchange(ctx, op, limit, encode, decode)
 	}
 	payload, err := encode()
 	if err != nil {

@@ -25,7 +25,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{
-		Mode:     "standalone",
+		Mode: "standalone", SnapshotThreshold: 8192, TrailingLogs: 256, SnapshotInterval: 2 * time.Minute,
 		BrokerID: "broker-1", ListenAddr: "127.0.0.1:7101", DataDir: "data",
 		MaxRetainedBytes: 64 << 20, SegmentSize: 4194304, MaxMessageSize: 1048576, MaxKeySize: 65536,
 		MaxRequestSize: 2097152, MaxResponseSize: 4194304, MaxConnections: 128,
@@ -46,7 +46,7 @@ func TestCustomConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{
-		Mode:     "standalone",
+		Mode: "standalone", SnapshotThreshold: 8192, TrailingLogs: 256, SnapshotInterval: 2 * time.Minute,
 		BrokerID: "node-2", ListenAddr: "[::1]:7102", DataDir: `C:\FluxMQ Data\node-2`,
 		MaxRetainedBytes: 99, SegmentSize: 8192, MaxMessageSize: 1024, MaxKeySize: 128,
 		MaxRequestSize: 2048, MaxResponseSize: 4096, MaxConnections: 8,

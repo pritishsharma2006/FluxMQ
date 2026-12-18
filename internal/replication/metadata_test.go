@@ -105,7 +105,7 @@ func TestMetadataCluster(t *testing.T) {
 	n := c.nodes[leader]
 	state, err := n.Status()
 	check(t, err)
-	if state.Index == 0 || n.r.CommitIndex() < state.Index {
+	if state.Index == 0 || n.raft().CommitIndex() < state.Index {
 		t.Fatal(state)
 	}
 	c.converge(t, state)
@@ -128,7 +128,7 @@ func TestMetadataCluster(t *testing.T) {
 	check(t, err)
 	var log raft.Log
 	check(t, n.db.GetLog(fence.Index, &log))
-	if fence.Index <= state.Index || n.r.CommitIndex() < fence.Index || string(log.Data) != "\x00\x01\x00\x04" {
+	if fence.Index <= state.Index || n.raft().CommitIndex() < fence.Index || string(log.Data) != "\x00\x01\x00\x04" {
 		t.Fatal(fence, log)
 	}
 	status(t, cli.CreateTopic(ctx, "orders", 2), client.StatusTopicExists)
@@ -177,10 +177,10 @@ func TestMetadataCluster(t *testing.T) {
 			ghost = i
 		}
 	}
-	if ghost == 0 || ghost <= minority.r.CommitIndex() {
+	if ghost == 0 || ghost <= minority.raft().CommitIndex() {
 		t.Fatal("expected persisted uncommitted suffix", ghost)
 	}
-	t.Logf("uncommitted create at %d, commit index %d", ghost, minority.r.CommitIndex())
+	t.Logf("uncommitted create at %d, commit index %d", ghost, minority.raft().CommitIndex())
 	c.stop(t, next)
 	// Elect from the two disks that never received the isolated suffix.
 	c.boot(t, leader)
@@ -284,7 +284,7 @@ func TestPeerCompatibility(t *testing.T) {
 	for i := range c.nodes {
 		c.boot(t, i)
 	}
-	until(t, "compatible majority", func() bool { return c.nodes[0].r.State() == raft.Leader })
+	until(t, "compatible majority", func() bool { return c.nodes[0].raft().State() == raft.Leader })
 	check(t, c.dial(t, 0).CreateTopic(t.Context(), "a", 1))
 	until(t, "second replica", func() bool { _, err := c.nodes[1].manager.Lookup("a"); return err == nil })
 	// Exercise an actual direct handshake against the incompatible voter.
@@ -294,7 +294,7 @@ func TestPeerCompatibility(t *testing.T) {
 	var vote raft.RequestVoteResponse
 	req := raft.RequestVoteRequest{RPCHeader: raft.RPCHeader{ProtocolVersion: 3, ID: []byte("n0"), Addr: []byte(peers[0].Address)}, Term: 99}
 	err = c.nodes[0].transport.RequestVote("n2", raft.ServerAddress(peers[2].Address), &req, &vote)
-	if err == nil || vote.Granted || c.nodes[2].LastIndex() != 0 || c.nodes[2].r.CurrentTerm() != 0 {
+	if err == nil || vote.Granted || c.nodes[2].LastIndex() != 0 || c.nodes[2].raft().CurrentTerm() != 0 {
 		t.Fatal(err, vote)
 	}
 	_, err = c.dial(t, 2).ListTopics(t.Context())

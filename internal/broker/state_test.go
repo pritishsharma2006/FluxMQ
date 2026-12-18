@@ -8,12 +8,37 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"os"
 	"testing"
 
 	"github.com/pritishsharma2006/FluxMQ/internal/command"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
+
+func TestSnapshotGenerationFailure(t *testing.T) {
+	for _, cleanup := range []bool{false, true} {
+		m := manager(t, settings(t))
+		fresh := manager(t, settings(t))
+		must(t, m.Create("old", 1))
+		must(t, fresh.Create("new", 1))
+		if cleanup {
+			must(t, partition(t, m, "old", 0).Close())
+		} else {
+			m.stop(io.ErrUnexpectedEOF)
+		}
+		err := m.ReplaceState(fresh)
+		if !errors.Is(err, ErrStopped) || cleanup && !errors.Is(err, os.ErrClosed) || !cleanup && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatal(err)
+		}
+		if _, err := m.List(); !errors.Is(err, ErrStopped) {
+			t.Fatal(err)
+		}
+		if _, err := fresh.List(); !errors.Is(err, os.ErrClosed) {
+			t.Fatal(err)
+		}
+	}
+}
 
 func imageReader(data []byte) *io.SectionReader {
 	return io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data)))

@@ -25,6 +25,7 @@ const usage = `Usage: fluxctl COMMAND [flags]
 
 After any command: --addr HOST:PORT --dial-timeout 5s --request-timeout 10s
 Address precedence: --addr, FLUXMQ_ADDR, 127.0.0.1:7101.
+Use comma-separated endpoints for bounded failover.
 Use fluxctl COMMAND --help for details. Output is JSON with base64 message bytes.
 `
 

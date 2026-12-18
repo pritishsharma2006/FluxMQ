@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	ErrSnapshots = errors.New("production snapshot activation disabled")
+	ErrSnapshots = errors.New("snapshots disabled on isolated machine")
 	ErrSize      = errors.New("encoded proposal exceeds configured limit")
 )
 
@@ -33,7 +33,7 @@ type machine struct {
 	source    *broker.TopicManager
 	manifest  [32]byte
 	capturing *atomic.Bool
-	through   uint64 // Raft metadata boundary after an isolated restore
+	through   uint64 // Raft metadata boundary after restore
 	codec     command.Codec
 	apply     transition
 	mu        sync.Mutex
@@ -76,8 +76,7 @@ func (f *machine) Apply(l *raft.Log) any {
 	return f.state
 }
 
-// Keep both callbacks closed. Raft can compact after a manual snapshot
-// even when the automatic snapshot threshold is unreachable.
+// Only liveFSM may activate snapshots, paired with the durable store.
 func (*machine) Snapshot() (raft.FSMSnapshot, error) { return nil, ErrSnapshots }
 func (*machine) Restore(r io.ReadCloser) error       { return errors.Join(ErrSnapshots, r.Close()) }
 

@@ -5,6 +5,7 @@ go 1.25.5
 require (
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.1
+	golang.org/x/sys v0.47.0
 )
 
 require (
@@ -18,5 +19,4 @@ require (
 	github.com/mattn/go-colorable v0.1.12 // indirect
 	github.com/mattn/go-isatty v0.0.14 // indirect
 	go.etcd.io/bbolt v1.4.1 // indirect
-	golang.org/x/sys v0.47.0 // indirect
 )

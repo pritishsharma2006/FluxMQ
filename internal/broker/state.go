@@ -166,6 +166,32 @@ func writeDigest(w io.Writer, b []byte) error {
 	return err
 }
 
+// ValidateState checks the complete image without opening a generation.
+func ValidateState(src *io.SectionReader, c config.Config, manifest [32]byte, through uint64) (uint64, error) {
+	return decodeState(src, c, manifest, through, nil)
+}
+
+// ReplaceState consumes a private generation built with the same settings.
+// Keep the manager, executor, admission limits and supervisor signals stable.
+// The write lock drains all readers before obsolete partitions are closed.
+func (m *TopicManager) ReplaceState(fresh *TopicManager) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.health(); err != nil {
+		return errors.Join(err, fresh.Close())
+	}
+	if err := fresh.health(); err != nil {
+		return errors.Join(err, fresh.Close())
+	}
+	m.topics, fresh.topics = fresh.topics, m.topics
+	m.root, m.offsets = fresh.root, fresh.offsets
+	m.retained, m.published, m.totalPartitions = fresh.retained, fresh.published, fresh.totalPartitions
+	if err := fresh.Close(); err != nil {
+		return m.stop(err)
+	}
+	return nil
+}
+
 // RestoreState verifies the entire staged image before creating anything.
 // A second verified pass builds only a newly claimed private generation.
 func RestoreState(src *io.SectionReader, c config.Config, manifest [32]byte, through uint64, e DistributedExecutor) (*TopicManager, uint64, error) {

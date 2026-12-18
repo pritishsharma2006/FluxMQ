@@ -66,7 +66,7 @@ func TestMessageSuffix(t *testing.T) {
 			committed = true
 		}
 	}
-	if !produced || !committed || n.r.CommitIndex() > before {
+	if !produced || !committed || n.raft().CommitIndex() > before {
 		t.Fatal("missing conflicting suffix")
 	}
 	c.stop(t, leader)

@@ -171,7 +171,7 @@ func TestShutdownWithoutQuorum(t *testing.T) {
 		result <- err
 	}()
 	until(t, "uncommitted proposal", func() bool { return n.LastIndex() > before })
-	if n.r.CommitIndex() > before || len(n.pending) == 0 {
+	if n.raft().CommitIndex() > before || len(n.pending) == 0 {
 		t.Fatal("proposal not pending")
 	}
 	check(t, closeTogether(t, n))
@@ -183,7 +183,7 @@ func TestShutdownWithoutQuorum(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("caller still waiting")
 	}
-	if len(n.pending) != 0 || n.r.State() != raft.Shutdown {
+	if len(n.pending) != 0 || n.raft().State() != raft.Shutdown {
 		t.Fatal("incomplete shutdown")
 	}
 }

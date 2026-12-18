@@ -44,7 +44,7 @@ cancels connections and waits for handlers before closing storage. Blocking
 disk operations can delay shutdown. Keep backups and monitor disk and file
 handles. Topic limits do not bound segment growth or disk use.
 
-## Three-node Raft mode (CP-17)
+## Three-node Raft mode (CP-19)
 
 All six operations are available on the elected leader. Followers reject
 client requests even when their local partitions are caught up. Standalone
@@ -63,7 +63,7 @@ go build -o fluxctl.exe ./cmd/fluxctl
 ```
 
 In each of three terminals set the same membership, then run one node
-per terminal in the order shown. Use fresh CP-17 roots. CP-16 metadata
+per terminal in the order shown. Use fresh roots for a new cluster. CP-16 metadata
 directories are rejected without rewriting markers or consensus history.
 Their identity lacks the new payload accounting rules and command bounds.
 There is no in-place migration or rolling upgrade. Preserve the old cluster
@@ -133,7 +133,7 @@ An isolated former leader cannot commit a fresh fence.
 
 | v1 status | Meaning |
 |---|---|
-| 11 | Not leader. Select the current leader manually. |
+| 11 | Not leader. Try the current leader or configure failover. |
 | 12 | Reserved for unavailable operations. All six are enabled. |
 | 13 | Broker not ready, including failed readiness fences and full admission. |
 | 14 | Consensus outcome uncertain. Inspect the affected state before retrying. |
@@ -141,7 +141,7 @@ An isolated former leader cannot commit a fresh fence.
 Statuses 11–13 reject a mutation before submission. A lost reply, leadership
 loss during replication or local failure after submission can leave it
 committed. The SDK flags uncertain mutations with `client.ErrUncertain`
-and fluxctl uses exit 3. Neither retries nor discovers leaders automatically.
+and fluxctl uses exit 3. Failover never retries these uncertain mutations.
 
 ### Proposal and retained payload limits
 
@@ -195,6 +195,9 @@ root marker and Bolt identity also reject local configuration drift.
 data/raft17-n0/
   fluxmq.mode                        node, manifest digest and membership
   raft/raft.db                       authoritative log, votes and stable state
+  raft/snapshots/
+    fluxmq.mode                      snapshot ownership and identity
+    <sha256>.snap                    pinned FMR1 envelope and FMQS image
   materialized/
     fluxmq.mode                      derived directory ownership and identity
     run-<random>/                    fresh generation for each startup
@@ -207,8 +210,8 @@ data/raft17-n0/
 Keep standalone data separate. Avoid parent traversal and nesting roots.
 Do not link, share or modify live roots.
 Startup checks directory types and ownership, validates retained checksums
-and the initial membership, and opens a fresh empty generation. Only Raft
-delivers committed entries for reconstruction. Replay restores the same
+and static membership, and builds a fresh generation from the pinned image
+when present. Only Raft delivers subsequent committed entries. Replay restores the same
 records, timestamps, offsets, segment layouts, sparse indexes, capacity
 charges and consumer positions in order. A persisted conflicting
 suffix can be replaced before application. Damaged or interrupted old
@@ -225,11 +228,10 @@ consensus store. No replica can undo a committed create on other nodes.
 No manager lock is held while waiting for Raft. Slow storage can delay
 both application and shutdown.
 
-Production Raft snapshot activation, installation and prefix compaction
-remain disabled. Retain the entire
-history. Each fenced read adds a log entry. Every voter keeps consensus logs,
-materialized partitions and old generations. Disk use and full replay costs
-grow with history. Monitor space and open handles.
+Each fenced read adds a log entry. Snapshot compaction shortens the
+consensus log. **Messages and consumer positions remain in the snapshot.**
+Monitor disk space for Bolt, snapshots, materialized logs and old generations.
+Bolt can reuse freed pages without shrinking its file.
 
 ## Deterministic application (CP-14)
 
@@ -307,19 +309,58 @@ Shutdown drains handlers before taking the manager lock to close partitions.
   Investigate and restart with verified storage. A failed derived index
   alone preserves acknowledged records and sequential fallback.
 
-### Complete state snapshots (CP-18)
+### Complete state snapshots and upgrades
 
-The internal [FMQS v1 snapshot implementation](SNAPSHOTS.md) captures
-the complete applied state, including binary records and consumer positions.
-It streams an immutable staged file into a Raft snapshot sink and validates
-restoration in an isolated generation. SHA-256 covers the entire logical
-image. The image ceiling is 128 MiB, separate from the payload capacity.
+On each voter, Raft checks for a snapshot after a randomized delay between
+`-snapshot-interval` and twice that interval (default 2m, configurable 1s–24h).
+`-snapshot-threshold` defaults to 8192 entries and `-trailing-logs` to 256.
+Require `1 <= trailing-logs < snapshot-threshold <= 1073741824`. These
+settings are local. For a small demo use `-snapshot-threshold 4 -trailing-logs 1 -snapshot-interval 1s`.
 
-Production nodes still restart by replaying committed history. Manual Raft
-snapshots, automatic snapshots, InstallSnapshot and live manager replacement
-remain gated. CP-17 data directories and compatibility identities are unchanged.
-CP-19 must verify durable snapshot selection, metadata binding, safe live
-publication and recovery before enabling any log compaction.
+The [snapshot lifecycle](SNAPSHOTS.md) binds the complete FMQS v1 image to
+its Raft metadata and pins it in Bolt before compaction. Startup requires
+the pinned image and validates the retained log. A follower behind the
+compacted prefix installs the leader's image, switches to a verified private
+generation and applies the committed suffix. Reads still require fresh fences.
+An image over 128 MiB or another snapshot budget leaves history in place.
+A missing or corrupt required image stops recovery. Preserve the whole
+consensus directory for diagnosis. Never delete the pin or bootstrap again.
+
+For CP-17/18, stop all voters, back up each complete root and restart with
+the same IDs, voters, limits and paths without bootstrap. Command v1, the
+state-machine manifest and raft-v3 identities are unchanged. The FM19 peer
+handshake requires a coordinated upgrade. Older binaries reject the new
+directory layout and cannot replay compacted history. No rolling downgrade.
+
+### Client failover
+
+```go
+c, err := client.NewFailover(client.DefaultConfig(),
+    "127.0.0.1:7101", "127.0.0.1:7102", "127.0.0.1:7103")
+if err != nil { return err }
+defer c.Close()
+topics, err := c.ListTopics(ctx)
+```
+
+Use 1–16 distinct client addresses from one trusted cluster. They override
+`Config.Address`. Connections open lazily, with one active at a time.
+An operation starts at the last usable address and dials each address at most once.
+A safe failure on a cached socket leaves that address eligible for a fresh
+dial after the other endpoints.
+The caller deadline and request timeout cover the queue, dials and all attempts.
+Dials and reads share remaining time across remaining addresses. A mutation
+can use the full remaining time. Elections can outlast this budget.
+
+A connection failure before any request byte, or a validated NotLeader or
+NotReady rejection, allows another attempt. Reads can also retry a broken
+exchange. Invalid replies stop the operation. After possible submission,
+lost replies, partial sends and storage, internal or consensus uncertainty
+errors return `client.ErrUncertain` for all three mutations. Inspect state
+before deciding how to proceed. There is no exactly-once guarantee.
+
+Use the same policy with `fluxctl list-topics --addr 127.0.0.1:7101,127.0.0.1:7102,127.0.0.1:7103`
+or put that comma-separated list in `FLUXMQ_ADDR`. Single addresses keep
+the original one-connection behavior. Exit code 3 still means uncertain.
 
 ## Command-line client
 
@@ -419,7 +460,7 @@ Diagnostics go to stderr and include the broker status when available.
 Check the relevant topic, messages or committed position before retrying.
 Blind retries can duplicate records or overwrite progress. Output failures
 after acknowledgement leave the broker mutation in effect. The CLI never
-automatically retries, reconnects or batches requests.
+retries an uncertain mutation or batches requests.
 
 ## Manual consumption
 
@@ -581,6 +622,7 @@ func run() error {
 ```go
 func DefaultConfig() Config
 func Dial(ctx context.Context, cfg Config) (*Client, error)
+func NewFailover(cfg Config, addresses ...string) (*Client, error)
 func (c *Client) Close() error
 func (c *Client) CreateTopic(ctx context.Context, name string, partitions uint16) error
 func (c *Client) ListTopics(ctx context.Context) ([]Topic, error)
@@ -595,7 +637,7 @@ func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
   `MaxRequestSize`, `MaxResponseSize`, `MaxKeySize` and `MaxValueSize` default
   to 2 MiB, 4 MiB, 64 KiB and 1 MiB. Match custom broker limits explicitly.
   Sizes are bytes. The earlier of the caller and SDK deadlines applies.
-- One client owns one persistent TCP connection. Concurrent operations serialize
+- One client owns at most one active TCP connection. Concurrent operations serialize
   through response validation. Use separate clients for parallel exchanges.
   IDs start at 1 and wrap from the largest uint64 to 0. Only one is in flight.
   Closing is safe to repeat and interrupts I/O. Cancellation before sending
@@ -623,9 +665,8 @@ func (c *Client) Fetch(ctx context.Context, f FetchRequest) (FetchResult, error)
   Once any bytes are sent, a missing or invalid reply leaves the outcome
   uncertain. Storage, consensus uncertainty or internal failure replies also carry this marker
   because writes or publication may already have occurred. A successful
-  Produce acknowledges a synchronized append and, in Raft mode, quorum commitment. There is no automatic
-  retry, reconnect, pooling, background polling or exactly-once guarantee.
-  Dial a new client explicitly after a broken connection.
+  Produce acknowledges a synchronized append and, in Raft mode, quorum commitment. With `Dial`, reconnect explicitly after a broken connection.
+  `NewFailover` follows the bounded retry rules above.
 
 ## Broker API v1
 

@@ -8,7 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
+
 	"testing"
 	"time"
 
@@ -348,9 +348,7 @@ func TestSnapshotConcurrentCluster(t *testing.T) {
 	_, err := cli.Produce(ctx, "a", 0, nil, []byte("before"))
 	check(t, err)
 	check(t, cli.CommitOffset(ctx, "pay", "a", 0, 0))
-	if err = n.r.Snapshot().Error(); err == nil || !strings.Contains(err.Error(), ErrSnapshots.Error()) {
-		t.Fatal("manual activation", err)
-	}
+	check(t, n.raft().Snapshot().Error())
 	first, err := n.db.FirstIndex()
 	check(t, err)
 	if first != 1 {

@@ -51,7 +51,7 @@ func (p compatibility) exchange(c net.Conn, expected raft.ServerAddress, deadlin
 		return err
 	}
 	var hello [37]byte
-	copy(hello[:], "FM16")
+	copy(hello[:], "FM19")
 	copy(hello[4:], p.digest[:])
 	hello[36] = p.local
 	if n, err := c.Write(hello[:]); err != nil {
@@ -109,23 +109,27 @@ func safeRoot(path string) error {
 }
 
 func materialize(c config.Config, identity string, e broker.DistributedExecutor) (*broker.TopicManager, error) {
-	dir := filepath.Join(c.DataDir, "materialized")
-	// The parent was validated and claimed by openNode. Check the child
-	// itself before ClaimDirectory can follow an existing link.
-	if info, err := os.Lstat(dir); err == nil {
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("unsafe materialization path")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if _, err := config.ClaimDirectory(dir, "materialized-v1\n"+identity); err != nil {
-		return nil, err
-	}
-	fresh, err := os.MkdirTemp(dir, "run-")
+	fresh, err := newGeneration(c, identity)
 	if err != nil {
 		return nil, err
 	}
 	c.DataDir = fresh
 	return broker.OpenMaterialized(c, e)
+}
+
+func newGeneration(c config.Config, identity string) (string, error) {
+	dir := filepath.Join(c.DataDir, "materialized")
+	// The parent was validated and claimed by openNode. Check the child
+	// itself before ClaimDirectory can follow an existing link.
+	if info, err := os.Lstat(dir); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("unsafe materialization path")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if _, err := config.ClaimDirectory(dir, "materialized-v1\n"+identity); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(dir, "run-")
 }

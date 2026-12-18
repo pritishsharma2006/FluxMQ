@@ -68,10 +68,10 @@ func (n *Node) ready(ctx context.Context, read bool) error {
 		return broker.ErrNotReady
 	default:
 	}
-	if n.r.State() != raft.Leader {
+	if n.raft().State() != raft.Leader {
 		return broker.ErrNotLeader
 	}
-	term := n.r.CurrentTerm()
+	term := n.raft().CurrentTerm()
 	if read || n.readyTerm.Load() != term {
 		if _, err := n.submit(ctx, command.ReadFence{}); err != nil {
 			if errors.Is(err, raft.ErrNotLeader) {
@@ -79,7 +79,7 @@ func (n *Node) ready(ctx context.Context, read bool) error {
 			}
 			return errors.Join(broker.ErrNotReady, err)
 		}
-		if n.r.State() != raft.Leader || term != n.r.CurrentTerm() {
+		if n.raft().State() != raft.Leader || term != n.raft().CurrentTerm() {
 			return broker.ErrNotLeader
 		}
 		n.readyTerm.Store(term)
