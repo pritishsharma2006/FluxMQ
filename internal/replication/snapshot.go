@@ -7,7 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -143,7 +143,7 @@ func (s *stateSnapshot) Release() {
 	// Raft's Release has no error return. A failed unlink can be retried and
 	// keeps the slot charged so repeated failures cannot accumulate files.
 	if err := s.cleanup(); err != nil {
-		log.Printf("release snapshot: %v", err)
+		slog.Error("release snapshot", "error", err)
 	}
 }
 

@@ -15,9 +15,10 @@ go test ./...
 go run ./cmd/fluxmq -help
 ```
 
-### Quorum and failover tests
+### Integration, quorum and failover tests
 
 ```sh
+go test -count=1 -v ./tests/integration/...
 go test -count=1 -v -timeout=3m ./tests/cluster/...
 go test -count=1 -v -timeout=5m ./tests/fault/...
 ```
@@ -28,6 +29,41 @@ It checks minority rejection, majority progress and replica convergence
 after reconnecting the voters. The fault suite launches a voter in a child
 process, kills it after a leader acknowledgement and verifies the surviving
 quorum through the same SDK client. No external cluster is required.
+
+## Local health and metrics
+
+The broker writes structured JSON logs to stderr. HTTP monitoring is off
+by default. To enable it, give each broker a separate loopback IP and port.
+The listener is read-only and unauthenticated. Keep it local.
+
+```sh
+go run ./cmd/fluxmq -admin-listen 127.0.0.1:8101
+# From another terminal
+curl -i http://127.0.0.1:8101/health
+curl -i http://127.0.0.1:8101/ready
+curl http://127.0.0.1:8101/metrics
+```
+
+| GET path | Meaning |
+|---|---|
+| `/health` | Process liveness. Returns 503 for failed or stopping brokers. Recovery and elections can be live but unready. |
+| `/ready` | Returns 200 for an active standalone broker or a leader that has applied a fence in its current term. Otherwise returns 503, including on healthy followers. |
+| `/metrics` | Returns JSON with the same local status, storage counts and per-operation success and failure counters. |
+
+Check `state` for `recovering`, `active`, `unavailable` (no known leader),
+`failed` or `stopping`. Raft reports role, leader ID, term, commit index,
+last completed FSM command or restored snapshot index, and fence status.
+Probes never append commands. After each election, send a normal
+`list-topics` request directly to the leader to establish readiness if no
+client has contacted it yet. Local observations can lag leadership or
+quorum loss. All client operations still perform their normal checks.
+A failed Raft voter shuts down, so consult its logs after the listener exits.
+
+Counters reset on restart and count completed broker handlers, including
+rejections. They exclude framing failures and replay. A successful handler
+can still lose its reply. Storage figures cover published topics, partitions,
+consumer offset entries and logical key and value bytes, excluding file
+overhead and consensus storage.
 
 ## Run the broker
 

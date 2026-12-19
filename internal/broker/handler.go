@@ -53,6 +53,19 @@ func statusFor(err error) protocol.Status {
 // Handle processes one validated frame. The server owns both payloads and
 // closes on allocator failure. Return only public statuses for domain errors.
 func (m *TopicManager) Handle(ctx context.Context, r protocol.Request, allocate func(int) ([]byte, error)) (protocol.Status, error) {
+	status, err := m.handle(ctx, r, allocate)
+	if r.Operation > 0 && int(r.Operation) < len(m.operations) {
+		count := &m.operations[r.Operation]
+		if status == protocol.StatusOK && err == nil {
+			count.success.Add(1)
+		} else {
+			count.failure.Add(1)
+		}
+	}
+	return status, err
+}
+
+func (m *TopicManager) handle(ctx context.Context, r protocol.Request, allocate func(int) ([]byte, error)) (protocol.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.StatusInternalError, err
 	}

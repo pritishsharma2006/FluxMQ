@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"os"
 
 	"github.com/pritishsharma2006/FluxMQ/internal/command"
@@ -72,6 +73,7 @@ type failure struct{ err error }
 func (m *TopicManager) stop(err error) error {
 	if m.failed.CompareAndSwap(nil, &failure{fmt.Errorf("%w: %w", ErrStopped, err)}) && m.stopped != nil {
 		close(m.stopped)
+		slog.Error("broker storage failed", "error", err)
 	}
 	return m.failed.Load().err
 }

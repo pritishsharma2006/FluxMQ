@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -139,7 +139,7 @@ func (s *store) DeleteRange(first, last uint64) error {
 	if err := s.BoltStore.DeleteRange(first, last); err != nil {
 		return err
 	}
-	log.Printf("compacted consensus entries %d..%d through snapshot %d", first, last, boundary)
+	slog.Info("compacted consensus entries", "first", first, "last", last, "snapshot_index", boundary)
 	return nil
 }
 

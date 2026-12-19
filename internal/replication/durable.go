@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -405,7 +405,7 @@ func (s *diskSink) publish() (err error) {
 	d.resetThrough = resetThrough
 	if old.index() != 0 {
 		if e := os.Remove(filepath.Join(d.dir, old.id())); e != nil && !errors.Is(e, os.ErrNotExist) {
-			log.Printf("retire snapshot: %v", e)
+			slog.Warn("retire snapshot", "error", e)
 		}
 	}
 	if resetThrough != 0 {

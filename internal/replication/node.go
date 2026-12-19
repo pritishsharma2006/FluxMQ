@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 
@@ -38,6 +39,7 @@ type Node struct {
 	fsm          *machine
 	manager      *broker.TopicManager
 	readyTerm    atomic.Uint64
+	restoring    atomic.Bool
 	clients      *server.Server
 	served       chan struct{}
 	serveErr     error
@@ -111,6 +113,9 @@ func openWithDialer(cfg config.Config, rc *raft.Config, output io.Writer, testAp
 		rc.SnapshotThreshold, rc.TrailingLogs, rc.SnapshotInterval = cfg.SnapshotThreshold, cfg.TrailingLogs, cfg.SnapshotInterval
 	}
 	rc.LogLevel = "INFO"
+	if output == nil {
+		output = log.Default().Writer()
+	}
 	rc.LogOutput = output
 	if err := raft.ValidateConfig(rc); err != nil {
 		return nil, err

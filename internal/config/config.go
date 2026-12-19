@@ -19,6 +19,7 @@ type Config struct {
 	SnapshotInterval                time.Duration
 	BrokerID                        string
 	ListenAddr                      string
+	AdminAddr                       string
 	DataDir                         string
 	MaxRetainedBytes                int64
 	SegmentSize                     int64
@@ -47,6 +48,7 @@ func RegisterFlags(fs *flag.FlagSet) *Config {
 	fs.BoolVar(&c.Bootstrap, "bootstrap", false, "initialize a fresh cluster on the lowest voter ID")
 	fs.StringVar(&c.BrokerID, "broker-id", "broker-1", "unique broker identifier")
 	fs.StringVar(&c.ListenAddr, "listen", "127.0.0.1:7101", "TCP address (IP or localhost and port)")
+	fs.StringVar(&c.AdminAddr, "admin-listen", "", "optional HTTP health and metrics address (loopback IP:port)")
 	fs.StringVar(&c.DataDir, "data-dir", "data", "broker data directory")
 	fs.Int64Var(&c.MaxRetainedBytes, "max-retained-bytes", 64<<20, "logical retained key and value bytes across all topics")
 	fs.Int64Var(&c.SegmentSize, "segment-size", 4<<20, "log segment size in bytes")
@@ -82,6 +84,16 @@ func (c Config) Validate() error {
 	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 		return fmt.Errorf("listen port %q must be between 1 and 65535", port)
+	}
+	if c.AdminAddr != "" {
+		host, port, err := net.SplitHostPort(c.AdminAddr)
+		n, parseErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || !net.ParseIP(host).IsLoopback() || parseErr != nil || n == 0 {
+			return fmt.Errorf("admin-listen requires a loopback IP and port between 1 and 65535")
+		}
+		if c.AdminAddr == c.ListenAddr {
+			return fmt.Errorf("admin-listen must differ from listen")
+		}
 	}
 	switch c.Mode {
 	case "standalone":

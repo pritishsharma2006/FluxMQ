@@ -14,6 +14,7 @@ import (
 
 	"github.com/pritishsharma2006/FluxMQ/internal/command"
 	"github.com/pritishsharma2006/FluxMQ/internal/config"
+	"github.com/pritishsharma2006/FluxMQ/internal/protocol"
 	"github.com/pritishsharma2006/FluxMQ/internal/storage"
 )
 
@@ -34,6 +35,7 @@ type managedTopic struct {
 // TopicManager requires exclusive ownership of its data directory. The lock
 // order is manager, partition, segment. A nil topics map means closed.
 type TopicManager struct {
+	operations                    [protocol.OpGetCommittedOffset + 1]operationCounts
 	prepare                       func(context.Context) error
 	retained, capacity            uint64
 	stopped                       chan struct{}

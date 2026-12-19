@@ -4,7 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 
 	"github.com/hashicorp/raft"
 	"github.com/pritishsharma2006/FluxMQ/internal/broker"
@@ -29,6 +29,8 @@ func (f *liveFSM) Snapshot() (raft.FSMSnapshot, error) {
 // Lock order is snapshot store -> FSM -> manager -> partition -> segment.
 // No proposal or Raft future is awaited under these locks.
 func (f *liveFSM) Restore(input io.ReadCloser) (err error) {
+	f.node.restoring.Store(true)
+	defer f.node.restoring.Store(false)
 	d := f.images
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -103,6 +105,6 @@ func (f *liveFSM) Restore(input io.ReadCloser) (err error) {
 	}
 	f.state = Result{Index: index}
 	f.through = h.index()
-	log.Printf("restored snapshot index=%d term=%d retained=%d", index, h.term(), f.source.RetainedBytes())
+	slog.Info("restored snapshot", "index", index, "term", h.term(), "retained_bytes", f.source.RetainedBytes())
 	return nil
 }

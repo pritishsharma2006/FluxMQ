@@ -19,6 +19,19 @@ func parse(args ...string) (Config, error) {
 	return *cfg, cfg.Validate()
 }
 
+func TestAdminListen(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:9000", "[::1]:9001"} {
+		if c, err := parse("-admin-listen", addr); err != nil || c.AdminAddr != addr {
+			t.Fatal(addr, err)
+		}
+	}
+	for _, addr := range []string{"localhost:9000", "0.0.0.0:8080", "[::]:8080", "192.0.2.1:9000", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:7101", "bad"} {
+		if _, err := parse("-admin-listen", addr); err == nil {
+			t.Fatal("accepted", addr)
+		}
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	got, err := parse()
 	if err != nil {
