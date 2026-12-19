@@ -15,6 +15,20 @@ go test ./...
 go run ./cmd/fluxmq -help
 ```
 
+### Quorum and failover tests
+
+```sh
+go test -count=1 -v -timeout=3m ./tests/cluster/...
+go test -count=1 -v -timeout=5m ./tests/fault/...
+```
+
+These tests use temporary data directories and loopback TCP. The cluster
+suite cuts live Raft connections while keeping client ports reachable.
+It checks minority rejection, majority progress and replica convergence
+after reconnecting the voters. The fault suite launches a voter in a child
+process, kills it after a leader acknowledgement and verifies the surviving
+quorum through the same SDK client. No external cluster is required.
+
 ## Run the broker
 
 ```sh

@@ -13,6 +13,7 @@ import (
 type streams struct {
 	net.Listener
 	compatibility
+	dial   DialPeer
 	mu     sync.Mutex
 	active map[*peerConn]struct{}
 }
@@ -46,7 +47,11 @@ func (s *streams) Dial(address raft.ServerAddress, timeout time.Duration) (net.C
 		return nil, net.ErrClosed
 	}
 	deadline := time.Now().Add(timeout)
-	raw, err := net.DialTimeout("tcp", string(address), timeout)
+	dial := s.dial
+	if dial == nil {
+		dial = net.DialTimeout
+	}
+	raw, err := dial("tcp", string(address), timeout)
 	if err != nil {
 		return nil, err
 	}

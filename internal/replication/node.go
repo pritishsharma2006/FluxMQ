@@ -53,10 +53,22 @@ type Node struct {
 
 // Open starts a broker node with a fresh committed-entry target.
 func Open(cfg config.Config) (*Node, error) {
-	return openNode(cfg, raft.DefaultConfig(), nil, nil)
+	return OpenWithDialer(cfg, net.DialTimeout)
+}
+
+// DialPeer opens a Raft connection before the mandatory compatibility handshake.
+type DialPeer func(network, address string, timeout time.Duration) (net.Conn, error)
+
+// OpenWithDialer routes only outbound consensus connections through dial.
+func OpenWithDialer(cfg config.Config, dial DialPeer) (*Node, error) {
+	return openWithDialer(cfg, raft.DefaultConfig(), nil, nil, dial)
 }
 
 func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply transition) (*Node, error) {
+	return openWithDialer(cfg, rc, output, testApply, net.DialTimeout)
+}
+
+func openWithDialer(cfg config.Config, rc *raft.Config, output io.Writer, testApply transition, dial DialPeer) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -118,7 +130,7 @@ func openNode(cfg config.Config, rc *raft.Config, output io.Writer, testApply tr
 	if err != nil {
 		return nil, errors.Join(err, listener.Close())
 	}
-	trans := raft.NewNetworkTransport(&streams{Listener: listener, compatibility: compat, active: make(map[*peerConn]struct{})}, 3, 2*time.Second, output)
+	trans := raft.NewNetworkTransport(&streams{Listener: listener, compatibility: compat, dial: dial, active: make(map[*peerConn]struct{})}, 3, 2*time.Second, output)
 	n := &Node{rc: rc, transport: trans, db: db, done: make(chan struct{}), pending: make(chan struct{}, MaxPending), stopping: make(chan struct{})}
 	if testApply == nil {
 		n.manager, err = materialize(cfg, identity, n)
