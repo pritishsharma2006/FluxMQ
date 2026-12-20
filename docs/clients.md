@@ -1,6 +1,239 @@
 # Using the FluxMQ clients
 
-[Quick start and examples](../README.md) · [Protocol and statuses](protocol.md) · [Offset storage](architecture.md#offset-storage-and-recovery)
+[Independent application](#build-an-independent-go-application) · [Quick start and examples](../README.md) · [Protocol and statuses](protocol.md) · [Offset storage](architecture.md#offset-storage-and-recovery)
+
+## Build an independent Go application
+
+Use Go 1.25.5 or later. Start the [standalone broker](../README.md#standalone-quick-start)
+on `127.0.0.1:7101`. Only the broker needs a data directory. The following
+application runs in a separate directory, with no local module replacement.
+
+In a terminal **outside the FluxMQ checkout**, create a new module. If you
+already have a Go module, run just the `go get` command in it.
+
+```sh
+mkdir order-app
+cd order-app
+go mod init example.com/order-app
+go get github.com/pritishsharma2006/FluxMQ/client@v0.1.0
+```
+
+Save the following as `main.go` in `order-app`. Run the commands below from
+that directory. The example uses one topic, one partition and a single
+worker per consumer identity. Each consume invocation processes at most
+one event so the restart position is easy to see.
+
+```go
+package main
+
+import (
+    "context"
+    "errors"
+    "flag"
+    "fmt"
+    "log"
+
+    "github.com/pritishsharma2006/FluxMQ/client"
+)
+
+const topic = "order-paid"
+
+func main() {
+    cluster := flag.Bool("cluster", false, "use the local three-voter cluster")
+    flag.Parse()
+    if err := run(context.Background(), *cluster); err != nil {
+        if errors.Is(err, client.ErrUncertain) {
+            log.Print("Check broker state before retrying this mutation.")
+        }
+        log.Fatal(err)
+    }
+}
+
+func run(ctx context.Context, cluster bool) error {
+    cfg := client.DefaultConfig()
+    var c *client.Client
+    var err error
+    if cluster {
+        c, err = client.NewFailover(cfg,
+            "127.0.0.1:7201", "127.0.0.1:7202", "127.0.0.1:7203")
+    } else {
+        c, err = client.Dial(ctx, cfg)
+    }
+    if err != nil {
+        return err
+    }
+    defer c.Close()
+
+    switch flag.Arg(0) {
+    case "create":
+        return c.CreateTopic(ctx, topic, 1)
+    case "publish":
+        id := flag.Arg(1)
+        if id == "" {
+            return errors.New("provide an order ID")
+        }
+        ack, err := c.Produce(ctx, topic, 0, []byte(id), []byte("paid"))
+        if err != nil {
+            return err
+        }
+        fmt.Println("published", id, "at offset", ack.Offset)
+        return nil
+    case "consume":
+        return consume(ctx, c, flag.Arg(1))
+    default:
+        return errors.New("use create, publish ORDER_ID or consume CONSUMER")
+    }
+}
+
+func consume(ctx context.Context, c *client.Client, consumer string) error {
+    start, found, err := c.GetCommittedOffset(ctx, consumer, topic, 0)
+    if err != nil {
+        return err
+    }
+    if !found {
+        start = 0
+    }
+    batch, err := c.Fetch(ctx, client.FetchRequest{
+        Topic: topic, Partition: 0, Offset: start, MaxRecords: 1, MaxBytes: 4096,
+    })
+    if err != nil {
+        return err
+    }
+    if len(batch.Records) == 0 {
+        fmt.Println("caught up at offset", start)
+        return nil
+    }
+    record := batch.Records[0]
+    if string(record.Value) != "paid" || len(record.Key) == 0 {
+        return fmt.Errorf("invalid payment at offset %d", record.Offset)
+    }
+    // Replace this output with the service's durable, idempotent action.
+    if _, err := fmt.Printf("%s processed %q at offset %d\n",
+        consumer, record.Key, record.Offset); err != nil {
+        return err
+    }
+    return c.CommitOffset(ctx, consumer, topic, 0, batch.NextOffset)
+}
+```
+
+### Publish and process events
+
+Use a fresh `order-paid` topic. Run `create` once per broker or cluster.
+If the topic exists, check its partition count with `ListTopics` before
+reusing it. A duplicate create returns `client.StatusTopicExists`.
+
+```sh
+go mod tidy
+go mod verify
+go list -m github.com/pritishsharma2006/FluxMQ
+go run . create
+go run . publish order-101
+go run . publish order-102
+go run . consume fulfillment
+```
+
+The module listing should end in `v0.1.0`. The two publish acknowledgements
+return offsets 0 and 1. Fulfillment processes `order-101` at offset 0 and
+commits 1, the next offset to fetch.
+
+### Restart the consumer
+
+Each command starts a new application process. To check broker persistence
+too, stop and restart the standalone broker with the same data directory
+before running these commands.
+
+```sh
+go run . consume fulfillment
+go run . consume fulfillment
+go run . consume notifications
+```
+
+Fulfillment resumes at `order-102` (offset 1), then reports
+`caught up at offset 2`. Notifications starts at `order-101` because it
+has its own position. A long-running worker can reuse the client and
+repeat the fetch loop with a delay on empty results. Fetch does not block
+waiting for new data.
+
+### Connect to three voters
+
+Start the [three-node cluster](../README.md#three-node-raft-cluster) and
+wait for an election. The cluster has its own storage. The `-cluster` flag
+selects `client.NewFailover` in the same program. Supply the **client TCP**
+ports, never Raft or HTTP ports.
+
+```sh
+go run . -cluster create
+go run . -cluster publish order-201
+go run . -cluster consume fulfillment
+```
+
+Find the leader via [metrics](../README.md#health-and-metrics). Stop that
+voter and wait for the remaining two to elect a replacement. Leave all
+three addresses in the application configuration.
+
+```sh
+go run . -cluster publish order-202
+go run . -cluster consume fulfillment
+```
+
+Expect offset 1 for both operations. Restart the stopped voter with its
+original directory and **without** `-bootstrap`. These commands exercise
+endpoint selection with a voter offline. The [leader crash test](../tests/fault/leader_test.go)
+also exercises an existing SDK connection across a leader change.
+
+## Order events across services
+
+A checkout service publishes payment events to `order-paid`.
+Fulfillment and notifications can progress independently, even if one
+service is offline.
+
+```mermaid
+flowchart LR
+    A["Checkout"] -->|Publish| T[("FluxMQ · order-paid")]
+    T -->|Fetch| F["Fulfillment"]
+    T -->|Fetch| N["Notifications"]
+    F -->|Commit fulfillment offset| T
+    N -->|Commit notifications offset| T
+```
+
+- **Checkout** records the payment and an outgoing event in one application
+  database transaction. An application-owned outbox worker publishes the
+  event with an order key and a stable event ID in the payload.
+- **Fulfillment** records the event ID and shipment request together before
+  committing its next offset. A repeated event can then be recognized.
+- **Notifications** uses a separate consumer identity and passes the event
+  ID to an email provider that supports idempotency, or handles duplicates
+  in its own application logic.
+
+The example above uses a short text value for clarity. Services must agree
+on their payload schema. Outbox delivery, schema management and duplicate
+suppression are application responsibilities. With multiple partitions,
+use a consistent order key for routing and track each partition separately.
+Coordinate workers externally so only one writer advances each consumer's
+position for a partition. Ordering applies within a partition. The sample
+uses explicit partition 0 and does not distribute work across partitions.
+
+### Delivery and errors
+
+| Situation | Application response |
+|---|---|
+| Processing fails | Leave the failed record uncommitted. Resume from the last successful position. |
+| Processing succeeds but the worker exits before commit | Expect redelivery. Make side effects idempotent for at-least-once processing. |
+| A mutation returns `client.ErrUncertain` | Check this first with `errors.Is`. Inspect the topic, event history or saved position before deciding whether to retry. |
+| A read fails during an election | Allow the election to finish. Retry with a bounded deadline and backoff. Reconnect a broken single-address client. |
+| A broker rejects a request | Use `errors.As` with `*client.BrokerError` and inspect its status. Correct invalid arguments or exhausted capacity before retrying. |
+
+FluxMQ provides no automatic consumer groups, transaction spanning your
+application and the broker, or exactly-once guarantee. See [manual consumption](#manual-consumption)
+and [failover](#failover) for the precise retry and ordering rules.
+
+### Language support
+
+The release includes a Go SDK. Other runtimes can invoke `fluxctl` as a
+subprocess and parse its JSON output and exit codes, or implement the
+[versioned TCP protocol](protocol.md). The monitoring HTTP listener does
+not accept messaging requests. Use trusted network boundaries because
+the broker provides neither authentication nor TLS.
 
 ## Command-line client
 
@@ -108,6 +341,39 @@ or `FLUXMQ_ADDR`. With the SDK pass each client endpoint separately to
 from different clusters.
 
 ## Go SDK
+
+### Publish from a local checkout
+
+With the standalone broker running and `orders` created, save this as `publish.go` in the parent directory of the checkout. Run `go run ../publish.go` from the repository root to use the local module.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    "github.com/pritishsharma2006/FluxMQ/client"
+)
+
+func main() {
+    ctx := context.Background()
+    c, err := client.Dial(ctx, client.DefaultConfig())
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer c.Close()
+    ack, err := c.Produce(ctx, "orders", 0, nil, []byte("shipped"))
+    if err != nil {
+        log.Print(err)
+        return
+    }
+    fmt.Println(ack.Partition, ack.Offset)
+}
+```
+
+See the [runnable resume example](#resume-after-restart) for fetching and committing.
 
 ### SDK reference
 

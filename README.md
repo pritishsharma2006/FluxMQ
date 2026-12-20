@@ -4,7 +4,7 @@
 
 Publish a message, commit a consumer offset, then stop the leader. With two voters still connected, you can fetch the same message and resume from the saved position on the newly elected leader.
 
-[Build](#build) · [Quick start](#standalone-quick-start) · [Go SDK](#go-sdk) · [Raft cluster](#three-node-raft-cluster) · [Failure tests](#tested-failure-scenarios) · [Benchmarks](#tests-and-benchmarks) · [Documentation](#documentation)
+[Build](#build) · [Quick start](#standalone-quick-start) · [Application integration](#using-fluxmq-in-your-application) · [Raft cluster](#three-node-raft-cluster) · [Failure tests](#tested-failure-scenarios) · [Benchmarks](#tests-and-benchmarks) · [Documentation](#documentation)
 
 ## Core features
 
@@ -97,38 +97,25 @@ The first offset is 0. The CLI encodes binary fields as base64, so `paid` appear
 
 **4. Check persistence.** Stop the broker with Ctrl+C, restart it with the same command and repeat `get-offset`. Expect `{"Found":true,"NextOffset":1}`. Fetch never commits automatically.
 
-## Go SDK
+## Using FluxMQ in Your Application
 
-With the standalone broker running and `orders` created, save this as `publish.go` in the parent directory of the checkout. Run `go run ../publish.go` from the repository root to use the local module.
+Run FluxMQ as a separate broker. Your application connects over TCP. For example, an order service can publish payment events to one topic while fulfillment and notifications each track their own progress.
 
-```go
-package main
+### Go SDK
 
-import (
-    "context"
-    "fmt"
-    "log"
+With Go 1.25.5 or later, run this in your application's Go module. You don't need a FluxMQ checkout to use the SDK.
 
-    "github.com/pritishsharma2006/FluxMQ/client"
-)
-
-func main() {
-    ctx := context.Background()
-    c, err := client.Dial(ctx, client.DefaultConfig())
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer c.Close()
-    ack, err := c.Produce(ctx, "orders", 0, nil, []byte("shipped"))
-    if err != nil {
-        log.Print(err)
-        return
-    }
-    fmt.Println(ack.Partition, ack.Offset)
-}
+```sh
+go get github.com/pritishsharma2006/FluxMQ/client@v0.1.0
 ```
 
-See the [runnable resume example](docs/clients.md#resume-after-restart) for fetching and committing.
+Import `github.com/pritishsharma2006/FluxMQ/client`. Use `client.Dial` for a [standalone broker](#standalone-quick-start) or `client.NewFailover` with the [cluster's client ports](#three-node-raft-cluster).
+
+- [Run an independent Go application](docs/clients.md#build-an-independent-go-application) to create a topic, publish, process and commit.
+- [Resume after a restart](docs/clients.md#restart-the-consumer) or [try cluster failover](docs/clients.md#connect-to-three-voters).
+- [Design an event-driven service](docs/clients.md#order-events-across-services) with independent consumers and idempotent processing.
+
+Go is the only SDK shipped with v0.1.0. Other languages can invoke `fluxctl` or implement the [binary protocol](docs/protocol.md). HTTP endpoints are for monitoring.
 
 > **Uncertain writes** — If a mutation returns `client.ErrUncertain` or CLI exit code 3, check broker state before retrying. The operation may already have succeeded.
 
