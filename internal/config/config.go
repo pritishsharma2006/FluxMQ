@@ -145,7 +145,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%s must be between 1 and %d bytes", limit.name, int64(math.MaxUint32))
 		}
 	}
-	// Minimum space for one maximum-size key/value and the planned fixed headers.
+	// Check fixed headers here. Topic names and operation metadata also consume frame space.
 	const (
 		recordHeader   = 34
 		requestHeader  = 16

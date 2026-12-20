@@ -1,6 +1,6 @@
 # Complete broker snapshots · FMQS v1
 
-Production Raft uses the complete FMQS v1 image for restart, compaction and
+Raft mode uses the complete FMQS v1 image for restart, compaction and
 InstallSnapshot. The image stays independent of the FMR1 metadata envelope
 described below. There is no public manual snapshot or restore endpoint.
 
@@ -13,7 +13,7 @@ from the start of FMQS. Fields are contiguous with no padding.
 |---:|---:|---|
 | 0 | 4 | ASCII `FMQS` |
 | 4 | 2 | u16 snapshot version 1 |
-| 6 | 32 | Raw CP-17 SHA-256 compatibility manifest digest |
+| 6 | 32 | Raw SHA-256 digest of the messaging compatibility manifest |
 | 38 | 8 | u64 last applied application-command index |
 | 46 | 8 | u64 sum of retained key and value lengths |
 | 54 | 2 | u16 topic count |
@@ -200,7 +200,7 @@ Integrity checks assume honest peers and trusted exclusive storage.
    closing Bolt and materialized partitions. Physical I/O may block shutdown.
 
 The scheduling defaults are 8192 entries, a 2m minimum randomized check
-interval and 256 trailing entries. See [configuration and upgrades](README.md#complete-state-snapshots-and-upgrades).
+interval and 256 trailing entries. See [configuration and upgrades](docs/architecture.md#complete-state-snapshots-and-upgrades).
 Manual Raft snapshots take the same path. Oversized state can prevent
 future snapshots while consensus history continues growing. There is
 no automatic removal of messages or consumer positions.
@@ -225,7 +225,7 @@ recovery. Normal matching installations keep the existing runtime.
 
 ### Restart and live installation
 
-Complete CP-17/18 histories can start at index one without a pin.
+An uncompacted raft-v3 history can start at index one without a pin.
 With a pin, startup requires its exact image and checks the voter identity,
 term, votes, membership, log checksums, continuity, term ordering and
 snapshot overlap. A missing required file or gap fails startup. Raft

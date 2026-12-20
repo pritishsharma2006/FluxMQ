@@ -237,7 +237,7 @@ func TestProposalReservation(t *testing.T) {
 	_, err = other.Produce(t.Context(), "x", 0, nil, nil)
 	status(t, err, client.StatusNotReady)
 	release <- struct{}{}
-	until(t, "future release", func() bool { return bytesPending() == MaxPendingBytes-size && len(n.pending) == 0 })
+	until(t, "proposal reservation returned", func() bool { return bytesPending() == MaxPendingBytes-size && len(n.pending) == 0 })
 	n.mu.Lock()
 	n.pendingBytes -= MaxPendingBytes - size
 	n.mu.Unlock()
@@ -253,7 +253,7 @@ func TestProposalCompatibility(t *testing.T) {
 	old := []byte("raft-v2\nn0\n" + strings.Repeat("a", 64) + "\n")
 	marker := filepath.Join(cfg.DataDir, "fluxmq.mode")
 	check(t, os.WriteFile(marker, old, 0600))
-	if n, err := Open(cfg); err == nil || !strings.Contains(err.Error(), "CP-16") {
+	if n, err := Open(cfg); err == nil || !strings.Contains(err.Error(), "raft-v2") {
 		if n != nil {
 			n.Close()
 		}
@@ -262,7 +262,7 @@ func TestProposalCompatibility(t *testing.T) {
 	got, err := os.ReadFile(marker)
 	check(t, err)
 	if !bytes.Equal(got, old) {
-		t.Fatal("rewrote CP-16 marker")
+		t.Fatal("rewrote incompatible raft-v2 marker")
 	}
 	cfg.DataDir = t.TempDir()
 	cfg.MaxMessageSize = MaxPendingBytes

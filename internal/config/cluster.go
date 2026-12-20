@@ -115,7 +115,7 @@ func ClaimDirectory(root, identity string) (bool, error) {
 				return false, err
 			}
 			if strings.HasPrefix(string(old), "raft-v2\n") {
-				return false, errors.New("CP-16 consensus directory incompatible with CP-17; use a fresh cluster root")
+				return false, errors.New("raft-v2 consensus directory is incompatible with raft-v3. Use a fresh cluster root")
 			}
 		}
 		if !info.Mode().IsRegular() || info.Size() != int64(len(identity)) {

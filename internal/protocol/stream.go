@@ -9,8 +9,8 @@ import (
 // ReadRequest and ReadResponse return one frame with caller-owned payload.
 // io.EOF means no new frame started. Mid-frame EOF matches both
 // ErrIncompleteFrame and io.ErrUnexpectedEOF. Other I/O failures propagate.
-// A rejected frame may leave unread bytes. A future server should close the
-// connection on framing failure instead of guessing the next boundary.
+// A rejected frame may leave unread bytes. Close the connection on
+// framing failure because the next frame boundary is unknown.
 func (c Codec) ReadRequest(src io.Reader) (Request, error) {
 	r, _, err := readFrame(src, RequestHeaderSize, c.MaxRequestSize)
 	return r, err

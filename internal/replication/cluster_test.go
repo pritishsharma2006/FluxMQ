@@ -19,7 +19,7 @@ import (
 
 var entryCodec = command.Codec{MaxKeySize: 64 << 10, MaxValueSize: 1 << 20}
 
-// CP-15 tests submit raw encoded commands through the same admission path.
+// Decode test commands before submitting through the normal admission path.
 func (n *Node) propose(ctx context.Context, data []byte) (Result, error) {
 	if uint64(len(data)) > n.fsm.codec.MaxEncodedSize() {
 		return Result{}, ErrSize
