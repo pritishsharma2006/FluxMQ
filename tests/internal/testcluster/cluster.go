@@ -13,14 +13,14 @@ import (
 	"github.com/pritishsharma2006/FluxMQ/internal/replication"
 )
 
-func Check(t *testing.T, err error) {
+func Check(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
-func Configs(t *testing.T) [3]config.Config {
+func Configs(t testing.TB) [3]config.Config {
 	t.Helper()
 	var addr [6]string
 	for i := range addr {
@@ -44,7 +44,7 @@ func Configs(t *testing.T) [3]config.Config {
 	return cfg
 }
 
-func Until(t *testing.T, what string, ready func() bool) {
+func Until(t testing.TB, what string, ready func() bool) {
 	t.Helper()
 	deadline := time.NewTimer(15 * time.Second)
 	defer deadline.Stop()
@@ -62,7 +62,7 @@ func Until(t *testing.T, what string, ready func() bool) {
 }
 
 // Leader requires agreement among the specified live voters.
-func Leader(t *testing.T, nodes [3]*replication.Node, voters ...int) int {
+func Leader(t testing.TB, nodes [3]*replication.Node, voters ...int) int {
 	t.Helper()
 	var leader int
 	Until(t, "agreed leader", func() bool {
@@ -84,7 +84,7 @@ func Leader(t *testing.T, nodes [3]*replication.Node, voters ...int) int {
 	return leader
 }
 
-func Healthy(t *testing.T, n *replication.Node) uint64 {
+func Healthy(t testing.TB, n *replication.Node) uint64 {
 	t.Helper()
 	select {
 	case <-n.Done():
@@ -96,7 +96,7 @@ func Healthy(t *testing.T, n *replication.Node) uint64 {
 	return state.Index
 }
 
-func Dial(t *testing.T, c config.Config) *client.Client {
+func Dial(t testing.TB, c config.Config) *client.Client {
 	t.Helper()
 	cfg := client.DefaultConfig()
 	cfg.Address = c.ListenAddr
