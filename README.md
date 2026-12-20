@@ -239,3 +239,7 @@ Hardware, caching and network latency affect these results. See the [benchmark m
 | [Binary protocol](docs/protocol.md) | TCP frames, request and response layouts, status codes and replicated commands |
 | [Snapshots](SNAPSHOTS.md) | Binary formats, integrity checks, compaction and follower installation |
 | [Verification](docs/verification.md) | Test suites, failure demonstrations and benchmark reproduction |
+
+## License
+
+FluxMQ is licensed under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.txt) for dependency licenses and source links.
